@@ -60,6 +60,33 @@ it("recovers the original pending email destination after consent without anothe
   expect(await notifications.confirmationJobs()).toEqual([job]);
 });
 
+it("replays a pre-upgrade receipt and recovers its pending email invitation after eviction", async () => {
+  const notifications = await captureNotifications();
+  const bindings = {
+    ...env, NOTIFICATION_PUBLIC_ORIGIN: "https://irisbeat.example",
+    NOTIFICATION_EMAIL: { async isConfigured() { return true; } },
+  };
+  const email = { channel: "email", address: "upgrade@example.com" };
+  const original = await receipt(await request(destinations, "POST", email, undefined, installation, bindings));
+  const [invitation] = await notifications.confirmationJobs();
+  expect(invitation).toBeDefined();
+  await captureNotifications();
+  const context = env.MONITORING.getByName("personal");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(email)));
+  await runInDurableObject(context, (_instance, { storage }) => {
+    // Seed the 0.5.1 format independently of the current receipt writer.
+    storage.sql.exec("INSERT INTO create_results (endpoint, key, digest, expiresAt, result) VALUES (?, ?, ?, ?, ?)",
+      destinations, "upgrade", digest, Date.now() + 60_000, JSON.stringify({
+        status: 201, body: original.body, headers: { "Content-Type": "application/json" }, confirmation: invitation,
+      }));
+  });
+  await evictDurableObject(context);
+  const replay = () => request(destinations, "POST", email, "upgrade").then(receipt);
+  expect(await replay()).toEqual(original);
+  expect(await replay()).toEqual(original);
+  expect(await notifications.confirmationJobs()).toEqual([invitation]);
+});
+
 it("hands off the committed email invitation once after interruption before enqueue", async () => {
   const notifications = await captureNotifications();
   const context = env.MONITORING.getByName("personal");
