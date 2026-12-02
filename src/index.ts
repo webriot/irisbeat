@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { CreateReceipts, monitorCollection, versionedDestinationsPath, type CreateEndpoint, type CreateResult, type IdempotencyRequest, type SavedCreateResult } from "./create-receipts";
 import { operatorPage, operatorScript, recipientAction, recipientPage, recipientScript, renderViewPartial, renderViewSnapshot, statusJson, styleSheet, themeScript, type StatusProjection } from "./ui";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { calendar } from "./calendar";
@@ -151,14 +152,6 @@ function allowedSubscriptionOrigin(request: Request, requireOrigin: boolean) {
     (url.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname));
 }
 
-const monitorCollection = "/api/v1/monitors";
-const versionedDestinationsPath = "/api/v1/destinations";
-const createResultCleanupLimit = 100;
-type CreateEndpoint = typeof monitorCollection | typeof versionedDestinationsPath;
-type IdempotencyRequest = { key: string; digest: ArrayBuffer };
-type CreateResult = { status: number; body: string; headers: Record<string, string> };
-type SavedCreateResult = CreateResult & { confirmation?: ConfirmationJob };
-
 function createdResource(resource: { id: string }, collection?: CreateEndpoint): CreateResult {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
   if (collection) headers.Location = collection + "/" + resource.id;
@@ -176,19 +169,19 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   private publishedStatus?: PublishedStatus;
   private publicationRetryAt = 0;
   private subscriptionAlarmCheck?: Promise<void>;
-  private readonly confirmationHandoffs = new Set<string>();
+  private readonly receipts: CreateReceipts;
 
   constructor(ctx: DurableObjectState, env: E) {
     super(ctx, env);
+    this.receipts = new CreateReceipts(ctx.storage.sql, async job => {
+      const state = ctx.storage.kv.get<StoredContext>("context");
+      if (state && this.currentConfirmation(state, job) && !await this.enqueueConfirmation(job)) return "retry";
+      return "complete";
+    });
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, createdAt INTEGER NOT NULL,
       expiresAt INTEGER, digest BLOB NOT NULL UNIQUE
     )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS create_results (
-      endpoint TEXT NOT NULL, key TEXT NOT NULL, digest BLOB NOT NULL, expiresAt INTEGER NOT NULL,
-      result TEXT NOT NULL, PRIMARY KEY (endpoint, key)
-    )`);
-    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS create_results_expiry ON create_results (expiresAt)");
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS notification_completions (
       deliveryId TEXT PRIMARY KEY, expiresAt INTEGER NOT NULL
     )`);
@@ -921,34 +914,14 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     return monitor ? monitorResource(monitor) : null;
   }
 
-  private lookupCreateResult(endpoint: CreateEndpoint, request?: IdempotencyRequest) {
-    if (!request) return;
-    const [saved] = this.ctx.storage.sql.exec<{ result: string | null }>(
-      "SELECT CASE WHEN digest = ? THEN result END AS result FROM create_results WHERE endpoint = ? AND key = ? AND expiresAt > ?",
-      request.digest, endpoint, request.key, Date.now(),
-    ).toArray();
-    if (saved) return saved.result === null ? "idempotency-conflict" as const : JSON.parse(saved.result) as SavedCreateResult;
-  }
-
   replayCreateResult(endpoint: CreateEndpoint, request: IdempotencyRequest) {
-    const saved = this.lookupCreateResult(endpoint, request);
-    return saved && saved !== "idempotency-conflict" && saved.confirmation
-      ? this.handoffCreateConfirmation(request.key, saved.confirmation).then(() => saved)
-      : saved;
-  }
-
-  private recordCreateResult(endpoint: CreateEndpoint, request: IdempotencyRequest, result: SavedCreateResult) {
-    const now = Date.now();
-    this.ctx.storage.sql.exec(
-      "INSERT OR REPLACE INTO create_results (endpoint, key, digest, expiresAt, result) VALUES (?, ?, ?, ?, ?)",
-      endpoint, request.key, request.digest, now + DAY, JSON.stringify(result),
-    );
+    return this.receipts.replay(endpoint, request);
   }
 
   async createMonitorResource(value: unknown, request?: IdempotencyRequest, limit?: number) {
     const prepared = await this.monitorConfigurations.prepareCreate(value);
     // Check again after Calendar validation, which can yield.
-    const concurrent = this.lookupCreateResult(monitorCollection, request);
+    const concurrent = this.receipts.lookup(monitorCollection, request);
     if (concurrent) return concurrent;
     if (!prepared) return;
     let response: CreateResult | undefined;
@@ -956,7 +929,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
       const created = createdResource(monitorResource(current), monitorCollection);
       response = created;
       return this.commitMonitorConfiguration(state, state.pageName, undefined, current, request
-        ? () => this.recordCreateResult(monitorCollection, request, created) : undefined);
+        ? () => this.receipts.record(monitorCollection, request, created) : undefined);
     });
     if (result === null || result === destinationPendingConfirmation) return result;
     return response;
@@ -994,15 +967,15 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   }
 
   async createDestinationResource(update: DestinationUpdate, origin?: string, request?: IdempotencyRequest) {
-    const saved = request && this.replayCreateResult(versionedDestinationsPath, request);
+    const saved = request && this.receipts.replay(versionedDestinationsPath, request);
     if (saved) return saved;
     let committed: SavedCreateResult | undefined;
     const result = await this.changeDestination(null, update, false, origin, request ? (destination, confirmation) => {
       committed = { ...createdResource(destination), confirmation };
-      this.recordCreateResult(versionedDestinationsPath, request, committed);
+      this.receipts.record(versionedDestinationsPath, request, committed);
     } : undefined);
     if (committed?.confirmation && request) {
-      await this.handoffCreateConfirmation(request.key, committed.confirmation);
+      await this.receipts.handoff(versionedDestinationsPath, request.key, committed.confirmation);
     }
     return committed ?? (result && typeof result === "object"
       ? result.destination && createdResource(result.destination) : result);
@@ -1117,22 +1090,6 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     } catch {
       console.error(JSON.stringify({ event: "notification_enqueue_failed", kind: job.kind }));
       return false;
-    }
-  }
-
-  private async handoffCreateConfirmation(key: string, job: ConfirmationJob) {
-    if (this.confirmationHandoffs.has(job.deliveryId)) return;
-    this.confirmationHandoffs.add(job.deliveryId);
-    try {
-      const state = this.ctx.storage.kv.get<StoredContext>("context");
-      if (state && this.currentConfirmation(state, job) && !await this.enqueueConfirmation(job)) return;
-      this.ctx.storage.sql.exec(
-        `UPDATE create_results SET result = json_remove(result, '$.confirmation')
-         WHERE endpoint = ? AND key = ? AND json_extract(result, '$.confirmation.deliveryId') = ?`,
-        versionedDestinationsPath, key, job.deliveryId,
-      );
-    } finally {
-      this.confirmationHandoffs.delete(job.deliveryId);
     }
   }
 
@@ -1311,12 +1268,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   }
 
   async check(at: number, writeLimit = availabilityWriteLimit) {
-    this.ctx.storage.sql.exec(
-      `DELETE FROM create_results WHERE rowid IN (
-        SELECT rowid FROM create_results WHERE expiresAt <= ? ORDER BY expiresAt LIMIT ?
-      )`,
-      Date.now(), createResultCleanupLimit,
-    );
+    this.receipts.pruneExpired();
     const pending: Promise<void>[] = [];
     const { monitors } = this.read(Math.max(at, Date.now()), { pending });
     const calendarPolicy = this.prepareOutboundCalendars();

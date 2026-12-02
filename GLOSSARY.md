@@ -10,3 +10,6 @@ The Operator’s chosen name, target, publication and timing settings for a Moni
 
 **Operator session**:
 An operator’s authenticated visit to the Operator view, from sign-in until sign-out, authorization loss, or page reload.
+
+**Create receipt**:
+The record of the original successful response to a keyed request to create a Monitor or notification destination. For an email destination, it also identifies any original invitation still awaiting handoff.
