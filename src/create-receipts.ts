@@ -12,7 +12,7 @@ export type SavedCreateResult = CreateResult & { confirmation?: ConfirmationJob 
 export class CreateReceipts {
   private readonly confirmationHandoffs = new Set<string>();
 
-  constructor(private readonly sql: SqlStorage, private readonly deliverIfCurrent: (job: ConfirmationJob) => Promise<boolean>) {
+  constructor(private readonly sql: SqlStorage, private readonly deliverIfCurrent: (job: ConfirmationJob) => Promise<"complete" | "retry">) {
     sql.exec(`CREATE TABLE IF NOT EXISTS create_results (
       endpoint TEXT NOT NULL, key TEXT NOT NULL, digest BLOB NOT NULL, expiresAt INTEGER NOT NULL,
       result TEXT NOT NULL, PRIMARY KEY (endpoint, key)
@@ -48,7 +48,7 @@ export class CreateReceipts {
     if (this.confirmationHandoffs.has(job.deliveryId)) return;
     this.confirmationHandoffs.add(job.deliveryId);
     try {
-      if (!await this.deliverIfCurrent(job)) return;
+      if (await this.deliverIfCurrent(job) === "retry") return;
       this.sql.exec(
         `UPDATE create_results SET result = json_remove(result, '$.confirmation')
          WHERE endpoint = ? AND key = ? AND json_extract(result, '$.confirmation.deliveryId') = ?`,

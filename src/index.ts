@@ -175,8 +175,8 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     super(ctx, env);
     this.receipts = new CreateReceipts(ctx.storage.sql, async job => {
       const state = ctx.storage.kv.get<StoredContext>("context");
-      if (state && this.currentConfirmation(state, job)) return this.enqueueConfirmation(job);
-      return true;
+      if (state && this.currentConfirmation(state, job) && !await this.enqueueConfirmation(job)) return "retry";
+      return "complete";
     });
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS api_keys (
       id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, createdAt INTEGER NOT NULL,
