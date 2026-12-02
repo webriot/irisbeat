@@ -27,6 +27,63 @@ async function resource(response: Promise<Response>, expected = 200) {
 
 afterEach(async () => { await reset(); });
 
+it("lists saved destinations once each independently of Monitor assignments", async () => {
+  async function expectInventory(...saved: NotificationDestination[]) {
+    const response = await request(destinations);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("Cache-Control")).toBe("no-store");
+    const listed = await response.json<{ destinations: NotificationDestination[] }>();
+    expect(listed).toEqual({ destinations: saved.length === 0 ? [] : expect.arrayContaining(saved) });
+    expect(listed.destinations).toHaveLength(saved.length);
+  }
+
+  await expectInventory();
+  const webhook = await resource(request(destinations, "POST", { url: "https://hooks.example/alerts" }), 201);
+  const bindings = {
+    ...env, NOTIFICATION_PUBLIC_ORIGIN: "https://irisbeat.example",
+    NOTIFICATION_EMAIL: { async isConfigured() { return true; } },
+  };
+  const email = await resource(request(destinations, "POST", {
+    channel: "email", address: "Ops@example.com",
+  }, installation, bindings), 201);
+  const savedWebhook = await resource(request(destinations + "/" + webhook.id));
+  const savedEmail = await resource(request(destinations + "/" + email.id));
+  expect(savedEmail).toMatchObject({ channel: "email", confirmed: false });
+  await expectInventory(savedWebhook, savedEmail);
+
+  const monitorPaths = [];
+  for (const name of ["Primary", "Backup"]) {
+    const created = await request("/api/v1/monitors", "POST", {
+      name, kind: "heartbeat", destinationIds: [webhook.id],
+    });
+    expect(created.status).toBe(201);
+    const saved = await created.json<{ id: string; destinationIds: string[] }>();
+    expect(saved.destinationIds).toEqual([webhook.id]);
+    monitorPaths.push("/api/v1/monitors/" + saved.id);
+    await expectInventory(savedWebhook, savedEmail);
+  }
+  for (const path of monitorPaths) {
+    const cleared = await request(path, "PATCH", { destinationIds: [] });
+    expect(cleared.status).toBe(200);
+    expect(await cleared.json()).toMatchObject({ destinationIds: [] });
+    await expectInventory(savedWebhook, savedEmail);
+  }
+
+  const webhookPath = destinations + "/" + webhook.id;
+  const renamed = await resource(request(webhookPath, "PATCH", { name: "Renamed" }));
+  expect(renamed).toEqual({ ...savedWebhook, name: "Renamed" });
+  await expectInventory(renamed, savedEmail);
+
+  const url = "https://hooks.example/replacement";
+  const replacement = await resource(request(webhookPath, "PATCH", { url }));
+  expect(replacement).toEqual({ ...renamed, id: expect.any(String), url });
+  expect(replacement.id).not.toBe(webhook.id);
+  await expectInventory(replacement, savedEmail);
+
+  expect((await request(destinations + "/" + replacement.id, "DELETE")).status).toBe(204);
+  await expectInventory(savedEmail);
+});
+
 it("creates a webhook and returns its exact saved resource", async () => {
   const created = await resource(request(destinations, "POST", {
     channel: "webhook", name: " Ops ", url: "https://discord.com/api/v10/webhooks/123/token?wait=true",
@@ -138,7 +195,7 @@ it("keeps email destinations pending until recipient consent and requires fresh 
   expect((await request(replacementPath)).status).toBe(404);
 });
 
-it("requires Write authority on every destination method and keeps versioned routes self-hosted", async () => {
+it("requires Write authority on every destination method and a configured hosted secret", async () => {
   const keys = "/api/operator/api-keys";
   async function issue(role: "read" | "write") {
     const issued = await request(keys, "POST", { name: role, role });
@@ -151,6 +208,7 @@ it("requires Write authority on every destination method and keeps versioned rou
   const created = await resource(request(destinations, "POST", value, write.secret), 201);
   const path = destinations + "/" + created.id;
   const operations = [
+    [destinations, "GET"],
     [destinations, "POST", value],
     [path, "GET"],
     [path, "PATCH", { name: "Write key" }],
@@ -170,6 +228,10 @@ it("requires Write authority on every destination method and keeps versioned rou
     expect(await denied.json()).toEqual({ error: "Forbidden" });
     expect((await request(endpoint, method, body, installation, env, hosted)).status).toBe(404);
   }
+  expect((await request(destinations, "GET", undefined, "invalid")).status).toBe(401);
+  const listed = await request(destinations, "GET", undefined, write.secret);
+  expect(listed.status).toBe(200);
+  expect(await listed.json()).toEqual({ destinations: [created] });
   expect((await request(destinations, "POST", null, read.secret)).status).toBe(403);
   expect((await request(operatorDestinations, "GET", undefined, installation, env, hosted)).status).toBe(200);
   expect((await request(operatorDestinations, "GET", undefined, write.secret)).status).toBe(401);
@@ -189,9 +251,11 @@ it("rejects invalid destination edits without changing the saved configuration",
   for (const body of [{}, { name: " " }, { name: "Discard", url: "http://hooks.example" }, { channel: "email" }]) {
     expect((await request(path, "PATCH", body)).status).toBe(400);
   }
-  const collection = await request(destinations);
-  expect(collection.status).toBe(405);
-  expect(collection.headers.get("Allow")).toBe("POST");
+  for (const method of ["HEAD", "DELETE"]) {
+    const collection = await request(destinations, method);
+    expect(collection.status).toBe(405);
+    expect(collection.headers.get("Allow")).toBe("GET, POST");
+  }
   const head = await request(path, "HEAD");
   expect(head.status).toBe(405);
   expect(head.headers.get("Allow")).toBe("GET, PATCH, DELETE");

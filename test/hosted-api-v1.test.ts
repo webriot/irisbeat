@@ -115,6 +115,17 @@ it('allows a tenant Write key to reconcile destinations and retry creates', asyn
   expect(created).toMatchObject({ ...body, channel: 'webhook' });
   const path = destinations + '/' + created.id;
 
+  const other = await request(tenantB, destinations, secretB, 'POST', { url: 'https://hooks.example/other' });
+  expect(other.status).toBe(201);
+  const listA = await request(tenantA, destinations, write);
+  const listB = await request(tenantB, destinations, secretB);
+  expect(listA.status).toBe(200);
+  expect(listB.status).toBe(200);
+  expect(await listA.json()).toEqual({ destinations: [created] });
+  expect(await listB.json()).toEqual({ destinations: [await other.json()] });
+  expect((await request(tenantB, destinations, write)).status).toBe(401);
+  expect((await request(tenantA, destinations, read)).status).toBe(403);
+
   const edited = { ...created, name: 'Edited' };
   const patch = await request(tenantA, path, write, 'PATCH', { name: edited.name });
   expect(patch.status).toBe(200);
