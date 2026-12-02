@@ -33,7 +33,7 @@ it("lists saved destinations once each independently of Monitor assignments", as
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
     const listed = await response.json<{ destinations: NotificationDestination[] }>();
-    expect(listed).toEqual({ destinations: expect.arrayContaining(saved) });
+    expect(listed).toEqual({ destinations: saved.length === 0 ? [] : expect.arrayContaining(saved) });
     expect(listed.destinations).toHaveLength(saved.length);
   }
 
