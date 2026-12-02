@@ -3,17 +3,17 @@
 /** @jsxImportSource hono/jsx */
 import type { MonitoringContext, Status } from "./index";
 import { createOperatorSession } from "./operator-session";
+import { timingBounds, timingDefaults } from "./monitor-configuration";
 import { createMonitorEditor } from "./monitor-editor";
 import { ApiKeySettings, apiKeySettingsScript, apiKeySettingsStyles } from "./api-key-settings";
 import { parseEmailAddress, parseWebhook } from "./notification-jobs";
 import type { Child } from "hono/jsx";
 import { raw } from "hono/html";
-import { createStatusLedger, monitorActions } from "./status-ledger";
+import * as statusLedger from "./status-ledger";
 import { historyRetryAttempts, historyRetryInterval } from "./availability-history";
 
-import { mergeScopes, type ViewAudience, type ViewScope } from "./view-changes";
+import { mergeScopes, partialURL, type ViewAudience, type ViewScope } from "./view-changes";
 
-const statusLedger = createStatusLedger();
 export type StatusProjection = ReturnType<MonitoringContext["project"]>;
 type ViewMonitor = StatusProjection["monitors"][number];
 
@@ -64,7 +64,7 @@ function OperatorRows({ monitors, canEdit, floor }: { monitors: ViewMonitor[]; c
     <tr data-key={monitor.id}>
       <td>{monitor.name}</td><td class="status" data-state={monitor.state}>{statusLedger.stateLabel[monitor.state]}</td><td>{operatorSchedule(monitor, floor)}</td><td>{"published" in monitor && monitor.published ? "Published" : "Private"}</td>
       <td><div class="monitor-actions" id={`actions-${monitor.id}`} role="group" aria-label={`Actions ${monitor.name}`}>
-        {canEdit && monitorActions({ published: "published" in monitor && monitor.published }).map(({ key, label, icon }) =>
+        {canEdit && statusLedger.monitorActions({ published: "published" in monitor && monitor.published }).map(({ key, label, icon }) =>
           <button type="button" data-key={key} class={key === "delete" ? "monitor-action danger" : "monitor-action"} title={label} aria-label={`${label} ${monitor.name}`}>
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d={icon} /></svg><span class="action-label" aria-hidden="true">{label}</span>
           </button>)}
@@ -112,10 +112,11 @@ export function renderViewPartial(scope: ViewScope, data: StatusProjection, audi
       selections: data.monitors.map(({ id, destinationIds }) => ({ id, destinationIds })) };
     default: {
       const all = scope === "monitors";
+      const monitors = all ? data.monitors : data.monitors.filter(monitor => monitor.id === scope.slice(8));
       const html = operator
-        ? (data.monitors.length || all ? String(<OperatorRows monitors={data.monitors} canEdit={audience === "editor"} floor={data.minCheckIntervalSeconds ?? 60} />) : "")
-        : String(<PublicRows monitors={data.monitors} />);
-      return { html, ...(operator ? { monitors: data.monitors.map(({ history: _history, historyRetryToken: _token, ...monitor }) => monitor), minCheckIntervalSeconds: data.minCheckIntervalSeconds } : {}) };
+        ? (monitors.length || all ? String(<OperatorRows monitors={monitors} canEdit={audience === "editor"} floor={data.minCheckIntervalSeconds ?? 60} />) : "")
+        : String(<PublicRows monitors={monitors} />);
+      return { html, ...(operator ? { monitors: monitors.map(({ history: _history, historyRetryToken: _token, ...monitor }) => monitor), minCheckIntervalSeconds: data.minCheckIntervalSeconds } : {}) };
     }
   }
 }
@@ -199,8 +200,9 @@ if (/^[a-f0-9-]{36}$/.test(token)) {
 }
 `;
 
-function DurationControl({ field, label, min, max, value }: { field: string; label: string; min: number; max: number; value: number }) {
-  return <fieldset class="duration"><label for={field}>{label}</label><div class="duration-value"><input id={field} name={field} type="number" min={min} max={max} step="any" value={value} data-duration="" required /><select id={field + "-unit"} aria-label={label + " unit"}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option></select></div></fieldset>;
+function DurationControl({ field, label }: { field: keyof typeof timingDefaults; label: string }) {
+  const [min, max] = timingBounds[field];
+  return <fieldset class="duration"><label for={field}>{label}</label><div class="duration-value"><input id={field} name={field} type="number" min={min} max={max} step="any" value={timingDefaults[field]} data-duration="" required /><select id={field + "-unit"} aria-label={label + " unit"}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option></select></div></fieldset>;
 }
 
 function Operator({ hosted }: { hosted: boolean }) {
@@ -235,13 +237,13 @@ function Operator({ hosted }: { hosted: boolean }) {
             <output id="schedule-explanation" aria-live="polite"></output>
             <ol id="schedule-occurrences" aria-label="Next three occurrences"></ol>
           </fieldset>
-          <DurationControl field="intervalSeconds" label="Interval" min={60} max={86400} value={60} />
-          <DurationControl field="timeoutSeconds" label="Timeout" min={1} max={60} value={10} />
+          <DurationControl field="intervalSeconds" label="Interval" />
+          <DurationControl field="timeoutSeconds" label="Timeout" />
           <label for="failureThreshold">Consecutive failures</label><input id="failureThreshold" name="failureThreshold" type="number" min="1" max="100" step="1" value="2" required />
           <label for="recoveryThreshold">Consecutive successes</label><input id="recoveryThreshold" name="recoveryThreshold" type="number" min="1" max="100" step="1" value="2" required />
-          <DurationControl field="graceSeconds" label="Grace" min={1} max={86400} value={30} />
-          <DurationControl field="silenceSeconds" label="Silence" min={60} max={86400} value={180} />
-          <DurationControl field="recoverySpacingSeconds" label="Recovery spacing" min={60} max={86400} value={60} />
+          <DurationControl field="graceSeconds" label="Grace" />
+          <DurationControl field="silenceSeconds" label="Silence" />
+          <DurationControl field="recoverySpacingSeconds" label="Recovery spacing" />
           <label class="checkbox" for="published"><input id="published" name="published" type="checkbox" checked />Published</label>
           <fieldset id="destination-selection" hidden><legend tabindex={-1}>Notification destinations</legend>
             <div id="destination-choices"></div><p id="no-destination-choices">No destinations</p>
@@ -281,6 +283,7 @@ export function operatorPage(hosted = false) {
 
 // Runs before the stylesheet to apply a saved preference before first paint.
 export const themeScript = `
+const byId = id => document.getElementById(id);
 const viewMediaType = "application/vnd.irisbeat.view+json";
 const mergeScopes = (${mergeScopes.toString()});
 function reconcile(parent, next, only) {
@@ -316,13 +319,13 @@ function reconcileNodes(parent, nodes) {
 }
 let retryHadFocus = false;
 function snapshotPending(pending) {
-  const retry = document.getElementById('retry');
+  const retry = byId('retry');
   if (pending && !retry.disabled) retryHadFocus = retry === document.activeElement;
-  if (pending && !document.getElementById('stale').hidden) document.getElementById('sync-announcement').textContent = 'Retrying updates';
+  if (pending && !byId('stale').hidden) byId('sync-announcement').textContent = 'Retrying updates';
   retry.disabled = pending;
   if (!pending) {
-    if (!document.getElementById('stale').hidden) {
-      document.getElementById('sync-announcement').textContent = 'Updates unavailable';
+    if (!byId('stale').hidden) {
+      byId('sync-announcement').textContent = 'Updates unavailable';
       if (retryHadFocus && document.activeElement === document.body) retry.focus();
     }
     retryHadFocus = false;
@@ -330,8 +333,8 @@ function snapshotPending(pending) {
   retry.textContent = pending ? 'Retrying…' : 'Retry';
 }
 function snapshotFailure(failed) {
-  const stale = document.getElementById('stale');
-  const announcement = document.getElementById('sync-announcement');
+  const stale = byId('stale');
+  const announcement = byId('sync-announcement');
   const recovered = !failed && !stale.hidden;
   if (recovered && (stale.contains(document.activeElement) || (retryHadFocus && document.activeElement === document.body))) {
     const heading = document.querySelector('h1');
@@ -340,9 +343,7 @@ function snapshotFailure(failed) {
   stale.hidden = !failed;
   announcement.textContent = failed ? 'Updates unavailable' : recovered ? 'Updates restored' : announcement.textContent;
 }
-function partialURL(base, scope, revision) {
-  return base + '/partials/' + scope + '?revision=' + revision;
-}
+const partialURL = (${partialURL.toString()});
 function fragment(html) {
   const template = document.createElement('template');
   template.innerHTML = html;
@@ -379,7 +380,7 @@ function liveSnapshots(path, read, authorize, viewPermission) {
     }
   }
   function pollingMode() {
-    const mode = document.getElementById('updates-mode');
+    const mode = byId('updates-mode');
     if (mode) mode.hidden = ready;
     if (ready || document.hidden || stopped) { clearInterval(polling); polling = undefined; }
     else if (!polling) polling = setInterval(sync, 60000);
@@ -519,7 +520,7 @@ const bucketFormat = new Intl.DateTimeFormat(undefined, { year: 'numeric', month
 const browserTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
 function updateTimeDisplays() {
   const now = new Date();
-  const clock = document.getElementById('page-clock');
+  const clock = byId('page-clock');
   clock.dateTime = now.toISOString();
   clock.textContent = instantFormat.format(now) + ' (' + browserTimeZone + ')';
   document.querySelectorAll('time[datetime]:not([data-schedule-preview]):not(#page-clock)').forEach(time => {
@@ -549,7 +550,7 @@ function initializeDisplay(scopes) {
     const detail = strip.nextElementSibling;
     function select(day) {
       selectedHistoryDays.set(strip.dataset.monitor, day.dataset.date);
-      if (!document.getElementById('login')) {
+      if (!byId('login')) {
         try { history.replaceState({ ...history.state, irisbeatDays: Object.fromEntries(selectedHistoryDays) }, ''); } catch {}
       }
       days.forEach(item => {
@@ -600,25 +601,23 @@ document.documentElement.dataset.theme = theme;
 document.addEventListener('DOMContentLoaded', () => {
   initializeDisplay();
   setInterval(() => {
-    const previous = document.getElementById('page-clock').dateTime.slice(0, 10);
+    const previous = byId('page-clock').dateTime.slice(0, 10);
     if (previous !== new Date().toISOString().slice(0, 10)) initializeDisplay();
     else updateTimeDisplays();
   }, 1000);
-  if (document.getElementById('public-status')) {
+  if (byId('public-status')) {
     const updates = liveSnapshots('/api/status/events/v2', async (current, hint, controller) => {
       const timeout = setTimeout(() => controller.abort(), 10000);
       try {
+        const scopes = hint && mergeScopes([], hint.scopes).sort();
+        const response = await fetch(hint ? partialURL('/api/status', scopes, hint.revision) : '/api/status', {
+          signal: controller.signal, headers: hint ? undefined : { Accept: viewMediaType },
+        });
+        if (!response.ok) throw new Error('Request failed');
+        const data = await response.json();
         if (hint) {
-          const scopes = mergeScopes([], hint.scopes).sort();
-          const batch = scopes.length > 1;
-          const url = batch
-            ? '/api/status/partials?' + new URLSearchParams([['revision', hint.revision], ...scopes.map(scope => ['scope', scope])])
-            : partialURL('/api/status', scopes[0], hint.revision);
-          const response = await fetch(url, { signal: controller.signal });
-          if (!response.ok) throw new Error('Request failed');
-          const data = await response.json();
           if (data.revision < hint.revision || !Number.isSafeInteger(data.revision)) throw new Error('Revision unavailable');
-          const partials = batch ? data.partials : [{ scope: scopes[0], html: data.html }];
+          const partials = scopes.length > 1 ? data.partials : [{ scope: scopes[0], html: data.html }];
           if (!Array.isArray(partials) || partials.length !== scopes.length ||
               partials.some((part, index) => part?.scope !== scopes[index] || typeof part.html !== 'string'))
             throw new Error('Sections unavailable');
@@ -638,12 +637,9 @@ document.addEventListener('DOMContentLoaded', () => {
             }
           }
         } else {
-          const response = await fetch('/api/status', { headers: { Accept: viewMediaType }, signal: controller.signal });
-          if (!response.ok) throw new Error('Request failed');
-          const data = await response.json();
           if (!current()) return;
           if (typeof data.html !== 'string') throw new Error('Snapshot unavailable');
-          reconcile(document.getElementById('public-status'), fragment(data.html));
+          reconcile(byId('public-status'), fragment(data.html));
           document.title = data.pageName;
         }
         initializeDisplay(hint?.scopes);
@@ -652,9 +648,9 @@ document.addEventListener('DOMContentLoaded', () => {
         if (!hint?.history && current()) { snapshotFailure(true); return false; }
       } finally { clearTimeout(timeout); if (hint) controller.abort(); }
     });
-    document.getElementById('retry').addEventListener('click', () => updates.sync());
+    byId('retry').addEventListener('click', () => updates.sync());
   }
-  const control = document.getElementById('theme');
+  const control = byId('theme');
   control.value = theme;
   control.addEventListener('change', () => {
     theme = control.value;
@@ -831,7 +827,6 @@ const createOperatorSession = ${createOperatorSession.toString()};
 const createMonitorEditor = ${createMonitorEditor.toString()};
 const parseEmailAddress = ${parseEmailAddress.toString()};
 const parseWebhook = ${parseWebhook.toString()};
-const byId = id => document.getElementById(id);
 ${apiKeySettingsScript}
 const login = byId('login');
 const editor = byId('editor');
@@ -875,7 +870,7 @@ function closeDestinationForm(focus = false) {
   const add = destinationChannel === 'email' && emailConfigured ? addEmail : addWebhook;
   editingDestination = null;
   destinationForm.reset(); destinationForm.hidden = true; updateDestinationForm();
-  if (focus) (document.getElementById('edit-' + id) || add).focus();
+  if (focus) (byId('edit-' + id) || add).focus();
 }
 function openDestination(channel, destination) {
   const id = destination?.id ?? null;
@@ -932,7 +927,7 @@ function updateDeleted() {
   byId('end-maintenance').disabled = maintenanceMissing;
 }
 
-function focusActions(id) { (document.getElementById('actions-' + id)?.querySelector('button') || byId('new-monitor')).focus(); }
+function focusActions(id) { (byId('actions-' + id)?.querySelector('button') || byId('new-monitor')).focus(); }
 function localMinute(date) { return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16); }
 function declareMaintenance(monitor) {
   maintenanceForm.querySelector('label').textContent = 'End time (' + browserTimeZone + ')';
@@ -948,7 +943,7 @@ function declareMaintenance(monitor) {
   input.setCustomValidity('');
   maintenanceForm.hidden = false; updateDeleted(); byId('maintenance-dialog').showModal(); byId('maintenance-end').focus();
 }
-function closeMaintenance() { byId('maintenance-dialog').close(); maintenanceForm.hidden = true; queueMicrotask(() => (document.getElementById('actions-' + maintenanceForm.dataset.monitorId)?.querySelector('[data-key=maintenance]') || byId('new-monitor')).focus()); }
+function closeMaintenance() { byId('maintenance-dialog').close(); maintenanceForm.hidden = true; queueMicrotask(() => (byId('actions-' + maintenanceForm.dataset.monitorId)?.querySelector('[data-key=maintenance]') || byId('new-monitor')).focus()); }
 function clearSession() {
   byId('maintenance-dialog').close();
   document.querySelectorAll('button, input, select').forEach(control => { control.disabled = false; });
@@ -1040,7 +1035,7 @@ function renderOperatorSnapshot(data, savedField) {
   restoreOperatorFocus(focused);
 }
 
-const session = createOperatorSession(liveSnapshots, mergeScopes, {
+const session = createOperatorSession(liveSnapshots, mergeScopes, partialURL, {
   partials: renderOperatorPartials,
   snapshot: renderOperatorSnapshot,
   pageNameSaved() { savedPageName = byId('pageName').value; },
@@ -1076,7 +1071,7 @@ const session = createOperatorSession(liveSnapshots, mergeScopes, {
   previewFailed: error => monitorEditor.previewFailed(error),
 });
 const run = session.run;
-const monitorEditor = createMonitorEditor(form, session, focusActions, reconcileNodes);
+const monitorEditor = createMonitorEditor(form, session, focusActions, reconcileNodes, ${JSON.stringify(timingDefaults)});
 const apiKeySettings = createApiKeySettings(session);
 window.addEventListener('pagehide', () => apiKeySettings?.setActive(false));
 window.addEventListener('pageshow', syncApiKeySettings);
@@ -1124,7 +1119,7 @@ destinationForm.addEventListener('submit', async event => {
   const value = saved && !addressChanged(saved) ? { name } : { ...address, name };
   await run(id ? destinationsPath + '/' + encodeURIComponent(id) : destinationsPath, id ? 'PUT' : 'POST', value, () => {
     const add = destinationChannel === 'email' && emailConfigured ? addEmail : addWebhook;
-    closeDestinationForm(); queueMicrotask(() => (document.getElementById('edit-' + id) || add).focus());
+    closeDestinationForm(); queueMicrotask(() => (byId('edit-' + id) || add).focus());
   });
 });
 pageForm.addEventListener('submit', async event => { event.preventDefault(); await run('/api/operator', 'PUT', { pageName: byId('pageName').value }); });

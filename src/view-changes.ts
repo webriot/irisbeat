@@ -6,6 +6,13 @@ export type ViewScope = "page" | "banner" | "monitors" | "incidents" | "destinat
 export type ViewHint = { type: "changed"; revision: number; scopes: ViewScope[] };
 export type ViewChanges = Partial<Record<ViewAudience, ViewScope[]>>;
 
+export function partialURL(base: string, scopes: ViewScope[], revision: number) {
+  const query = new URLSearchParams({ revision: String(revision) });
+  if (scopes.length === 1) return base + '/partials/' + scopes[0] + '?' + query;
+  for (const scope of scopes) query.append('scope', scope);
+  return base + '/partials?' + query;
+}
+
 export function sharedScopes(...scopes: ViewScope[]): ViewChanges {
   return { public: scopes, reader: scopes, editor: scopes };
 }

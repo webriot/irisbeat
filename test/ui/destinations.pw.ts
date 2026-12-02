@@ -213,8 +213,11 @@ test('a rejected Monitor save refreshes a destination removed during Live update
       await new Promise<void>(resolve => { release = resolve; });
       await route.continue();
     }, { times: 1 });
-    expect((await request.delete('/api/operator/destinations/' + destination.id, { headers })).ok()).toBe(true);
-    live.send(JSON.stringify({ type: 'changed', revision: 1, scopes: ['destinations'] }));
+    const removed = await request.delete('/api/operator/destinations/' + destination.id, {
+      headers: { ...headers, Accept: 'application/vnd.irisbeat.view+json' },
+    });
+    expect(removed.ok()).toBe(true);
+    live.send(JSON.stringify({ type: 'changed', revision: (await removed.json()).revision, scopes: ['destinations'] }));
     await expect.poll(() => Boolean(release)).toBe(true);
     await expect(choice).toBeChecked();
     const rejected = page.waitForResponse(response => response.url().endsWith(path) && response.request().method() === 'PATCH');

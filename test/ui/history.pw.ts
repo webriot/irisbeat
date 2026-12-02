@@ -280,6 +280,7 @@ for (const { path, unavailable } of [{ path: '/', unavailable: false }, { path: 
       await expect(page.getByText('Polling', { exact: true })).toBeHidden();
       const row = page.locator(escaped);
       await expect(row.locator(unavailable ? '.history-unavailable' : '.percentage')).toHaveText(unavailable ? 'Bars unavailable' : 'No observations');
+      await expect(page.locator('#retry')).toBeEnabled();
       await page.clock.fastForward(30_000);
       await expect.poll(() => scopedReads).toBe(1);
       await expect(page.getByText('Updates unavailable', { exact: true })).toBeHidden();

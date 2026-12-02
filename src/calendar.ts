@@ -19,6 +19,10 @@ function field(source: string, min: number, max: number) {
   return [...values].sort((a, b) => a - b);
 }
 
+export function nextOccurrence(schedule: Schedule, after: number) {
+  return calendar(schedule.cron, schedule.timezone).next(after)[0];
+}
+
 export function calendar(cron: unknown, timezone: unknown = 'UTC') {
   if (typeof cron !== 'string' || cron.length > 256 || typeof timezone !== 'string' || timezone.length > 100 || /^[+-]/.test(timezone))
     throw new Error('Enter a cron expression and a named timezone');
@@ -26,11 +30,15 @@ export function calendar(cron: unknown, timezone: unknown = 'UTC') {
   if (sources.length !== 5) throw new Error('Use five cron fields: minute hour day-of-month month day-of-week');
   const fields = sources.map((source, i) => field(source, bounds[i][0], bounds[i][1]));
   fields[4] = [...new Set(fields[4].map(value => value % 7))];
-  const formatter = new Intl.DateTimeFormat('en-US', { timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
-  const local = (at: number) => {
-    const parts = Object.fromEntries(formatter.formatToParts(at).map(part => [part.type, part.value]));
-    return Date.UTC(Number(parts.year), Number(parts.month) - 1, Number(parts.day), Number(parts.hour), Number(parts.minute), Number(parts.second));
+  const formatter = new Intl.DateTimeFormat('en-US', { timeZone: timezone, hour: 'numeric', timeZoneName: 'longOffset' });
+  const zoneOffset = (at: number) => {
+    const name = formatter.formatToParts(at).find(part => part.type === 'timeZoneName')!.value;
+    const match = /^GMT([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(name);
+    if (name === 'GMT') return 0;
+    if (!match) throw new Error('Unsupported timezone offset');
+    return (match[1] === '+' ? 1 : -1) * (Number(match[2]) * 3600 + Number(match[3]) * 60 + Number(match[4] ?? 0)) * 1000;
   };
+  const local = (at: number) => Math.floor(at / 1000) * 1000 + zoneOffset(at);
   const dayOr = !sources[2].includes('*') && !sources[4].includes('*');
   const matchesDay = (date: Date) => {
     if (!fields[3].includes(date.getUTCMonth() + 1)) return false;
@@ -51,11 +59,7 @@ export function calendar(cron: unknown, timezone: unknown = 'UTC') {
     // Wildcard day steps can filter leap days by weekday; search a full Gregorian cycle per occurrence.
     for (let day = start; day <= start + count * 400 * 366 * DAY; day += DAY) {
       if (!matchesDay(new Date(day))) continue;
-      const offsets = new Set<number>();
-      for (const delta of [-2, -1, 0, 1, 2]) {
-        const sample = day + delta * DAY + DAY / 2;
-        offsets.add(local(sample) - sample);
-      }
+      const offsets = new Set([-2, -1, 0, 1, 2].map(delta => zoneOffset(day + delta * DAY + DAY / 2)));
       for (const hour of fields[1]) for (const minute of fields[0]) {
         const wall = day + (hour * 60 + minute) * 60_000;
         if (day === start && wall <= localAfter) continue;
@@ -73,14 +77,6 @@ export function calendar(cron: unknown, timezone: unknown = 'UTC') {
   function* gapSteps(seconds: number, after: number, inclusiveMinimum = false): Generator<void, boolean> {
     // Future cron instants are minute-aligned.
     if (seconds < 60 || (inclusiveMinimum && seconds === 60)) return true;
-    const offsetFormatter = new Intl.DateTimeFormat('en-US', { timeZone: formatter.resolvedOptions().timeZone, hour: 'numeric', timeZoneName: 'longOffset' });
-    const zoneOffset = (at: number) => {
-      const name = offsetFormatter.formatToParts(at).find(part => part.type === 'timeZoneName')!.value;
-      const match = /^GMT([+-])(\d{2}):(\d{2})(?::(\d{2}))?$/.exec(name);
-      if (name === 'GMT') return 0;
-      if (!match) throw new Error('Unsupported timezone offset');
-      return (match[1] === '+' ? 1 : -1) * (Number(match[2]) * 3600 + Number(match[3]) * 60 + Number(match[4] ?? 0)) * 1000;
-    };
     const limit = seconds * 1000;
     const tooClose = (gap: number) => inclusiveMinimum ? gap < limit : gap <= limit;
     const minutes = fields[1].flatMap(hour => fields[0].map(minute => hour * 60 + minute));

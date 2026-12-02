@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import type { mergeScopes, ViewHint, ViewScope } from './view-changes';
+import type { mergeScopes, partialURL, ViewHint, ViewScope } from './view-changes';
 
 type OperatorPartial = { scope: ViewScope; data: { html: string } };
 type PartialData = { html: string; revision: number; permission: 'reader' | 'editor' };
@@ -32,7 +32,7 @@ export interface OperatorSessionCallbacks {
 }
 
 // Self-contained: ui.tsx embeds this factory into the classic Operator script.
-export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewScopes: typeof mergeScopes, ui: OperatorSessionCallbacks) {
+export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewScopes: typeof mergeScopes, partialPath: typeof partialURL, ui: OperatorSessionCallbacks) {
   let secret = '';
   let permission: 'reader' | 'editor' = 'editor';
   let generation = 0;
@@ -46,13 +46,16 @@ export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewSco
   const applied = new Map<ViewScope, number>();
   // Object methods avoid bundler name helpers outside the stringified factory.
   const lifecycle = {
+    request(path: string, method: Method, signal?: AbortSignal, body?: unknown, acceptView = false) {
+      return fetch(path, {
+        method, signal, body: JSON.stringify(body),
+        headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json',
+          ...(acceptView ? { Accept: 'application/vnd.irisbeat.view+json' } : {}) },
+      });
+    },
     latest(started: number, version: number) { return started === generation && version === requestVersion; },
     async readPartials(scopes: ViewScope[], minimum: number, signal: AbortSignal, started: number) {
-      const query = new URLSearchParams({ revision: String(minimum) });
-      let path = '/api/operator/partials';
-      if (scopes.length === 1) path += '/' + scopes[0];
-      else for (const scope of scopes) query.append('scope', scope);
-      const response = await fetch(path + '?' + query, { headers: { Authorization: 'Bearer ' + secret }, signal });
+      const response = await fetch(partialPath('/api/operator', scopes, minimum), { headers: { Authorization: 'Bearer ' + secret }, signal });
       if (started === generation && response.status === 401) lifecycle.unauthorized();
       if (!response.ok) throw new Error('Request failed');
       const data = await response.json() as PartialBatch | PartialData;
@@ -82,17 +85,13 @@ export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewSco
       if (updates) return;
       const started = generation;
       updates = liveSnapshots('/api/operator/events/v2', (current, hint) => session.run('/api/operator', 'GET', undefined, undefined, current, hint), async () => {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 10000);
-        try {
-          const response = await fetch('/api/operator/events/ticket', { method: 'POST', headers: { Authorization: 'Bearer ' + secret }, signal: controller.signal });
-          if (started !== generation) throw new Error('Session ended');
-          if (response.status === 401 || response.status === 403) { lifecycle.unauthorized(); throw new Error('Unauthorized'); }
-          if (!response.ok) throw new Error('Subscription unavailable');
-          const grant = await response.json() as { ticket: string };
-          if (started !== generation) throw new Error('Session ended');
-          return grant.ticket;
-        } finally { clearTimeout(timeout); }
+        const response = await fetch('/api/operator/events/ticket', { method: 'POST', headers: { Authorization: 'Bearer ' + secret }, signal: AbortSignal.timeout(10000) });
+        if (started !== generation) throw new Error('Session ended');
+        if (response.status === 401 || response.status === 403) { lifecycle.unauthorized(); throw new Error('Unauthorized'); }
+        if (!response.ok) throw new Error('Subscription unavailable');
+        const grant = await response.json() as { ticket: string };
+        if (started !== generation) throw new Error('Session ended');
+        return grant.ticket;
       }, () => permission);
     },
     unauthorized() { session.signOut(); ui.failed('Unauthorized', false); },
@@ -128,19 +127,13 @@ export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewSco
         if (hint) {
           const scopes = mergeViewScopes([], hint.scopes).filter(scope => hint.history || lifecycle.appliedRevision(scope) < hint.revision);
           const batch = scopes.length ? await lifecycle.readPartials(scopes, hint.revision, controller.signal, started) : undefined;
-          if (lifecycle.latest(started, version) && current()) {
-            if (batch) {
-              lifecycle.applyPartials(batch);
-              if (!hint.history) ui.reading?.('success');
-            }
+          if (batch && lifecycle.latest(started, version) && current()) {
+            lifecycle.applyPartials(batch);
+            if (!hint.history) ui.reading?.('success');
           }
           return;
         }
-        const response = await fetch(path, {
-          signal: controller.signal,
-          method, headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json', Accept: 'application/vnd.irisbeat.view+json' },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        });
+        const response = await lifecycle.request(path, method, controller.signal, body, true);
         if (started !== generation) return;
         if (response.status === 401 || (reading && response.status === 403)) { lifecycle.unauthorized(); return; }
         if (!lifecycle.latest(started, version)) return;
@@ -213,23 +206,16 @@ export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewSco
       if (!secret || signal.aborted) return;
       const started = generation;
       const path = '/api/operator/api-keys' + (id ? '/' + encodeURIComponent(id) : '');
-      const response = await fetch(path, {
-        method,
-        headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json' },
-        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
-        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-      });
+      const response = await lifecycle.request(path, method, AbortSignal.any([signal, AbortSignal.timeout(10000)]), body);
       if (started !== generation || signal.aborted) return;
       if (response.status === 401 || response.status === 403) { lifecycle.unauthorized(); return; }
       if (response.status === 204) return null;
-      if (!response.ok) {
-        const data = await response.json().catch(() => undefined) as { error?: string } | undefined;
-        if (started !== generation || signal.aborted) return;
-        throw Object.assign(new Error(data?.error || 'Request failed'), { status: response.status });
-      }
-      const data = await response.json() as T;
+      const data = response.ok ? await response.json() as T : await response.json().catch(() => undefined);
       if (started !== generation || signal.aborted) return;
-      return data;
+      if (!response.ok) {
+        throw Object.assign(new Error((data as { error?: string } | undefined)?.error || 'Request failed'), { status: response.status });
+      }
+      return data as T;
     },
     cancelPreview() {
       ++previewSequence;
@@ -242,9 +228,7 @@ export function createOperatorSession(liveSnapshots: LiveSnapshots, mergeViewSco
       const started = generation;
       previewTimer = setTimeout(async () => {
         try {
-          const response = await fetch('/api/operator/schedule-preview', {
-            method: 'POST', headers: { Authorization: 'Bearer ' + secret, 'Content-Type': 'application/json' }, body: JSON.stringify(input()),
-          });
+          const response = await lifecycle.request('/api/operator/schedule-preview', 'POST', undefined, input());
           if (started !== generation) return;
           if (response.status === 401) { lifecycle.unauthorized(); return; }
           const data = await response.json() as SchedulePreview & { error?: string };

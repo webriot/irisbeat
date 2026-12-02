@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { withTimeout } from "./with-timeout";
 import type { Monitor } from "./monitor-configuration";
 
 export const DAY = 86_400_000;
@@ -136,7 +137,7 @@ function checkedRows(rows: unknown, query: AvailabilityQuery): AvailabilityRow[]
 
 export class Availability {
   private nextAttempt = new Map<string, number>();
-  private inFlight = new Map<string, { startedAt: number; rows: Promise<AvailabilityRow[]> }>();
+  private inFlight = new Map<string, { startedAt: number; rows: Promise<Map<string, AvailabilityRow[]>> }>();
 
   constructor(private env: AvailabilityEnv, private ctx: DurableObjectState) {
     ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS availability_outbox (
@@ -206,16 +207,9 @@ export class Availability {
   private async query(ids: string[], start: number, end: number, observation?: Observation, loggedBefore?: number) {
     const query = { tenantKey: this.ctx.id.toString(), monitorIds: ids, start, end, ...(observation ? { observation } : {}), ...(loggedBefore === undefined ? {} : { loggedBefore }) };
     const service = this.env.AVAILABILITY_QUERY;
-    if (!service) return checkedRows(await directQuery(this.env, query), query);
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error("Analytics Engine query timed out")), timeout);
-      });
-      return checkedRows(await Promise.race([service.queryAvailability(query), deadline]), query);
-    } finally {
-      if (timer !== undefined) clearTimeout(timer);
-    }
+    const rows = service ? await withTimeout(service.queryAvailability(query), timeout, "Analytics Engine query timed out")
+      : await directQuery(this.env, query);
+    return checkedRows(rows, query);
   }
 
   private queryHistory(scope: string[], batch: HistoryFence[], start: number, startedAt: number, loggedBefore?: number) {
@@ -223,8 +217,12 @@ export class Availability {
     const key = JSON.stringify([scope, revisions, start, loggedBefore]);
     let flight = this.inFlight.get(key);
     if (!flight) {
-      const rows = this.query(batch.map(({ id }) => id), start, start + 90 * DAY, undefined, loggedBefore)
-        .finally(() => this.inFlight.delete(key));
+      const ids = batch.map(({ id }) => id);
+      const rows = this.query(ids, start, start + 90 * DAY, undefined, loggedBefore).then(rows => {
+        const grouped = new Map(ids.map(id => [id, [] as AvailabilityRow[]]));
+        for (const row of rows) grouped.get(row.monitorId)!.push(row);
+        return grouped;
+      }).finally(() => this.inFlight.delete(key));
       flight = { startedAt, rows };
       this.inFlight.set(key, flight);
     }
@@ -246,9 +244,7 @@ export class Availability {
     for (let offset = 0; offset < observed.length; offset += batchSize) batches.push(observed.slice(offset, offset + batchSize));
     await Promise.all(batches.map(async batch => {
       try {
-        const rows = await this.queryHistory(scope, batch, start, now, loggedBefore).rows;
-        const byMonitor = new Map(batch.map(({ id }) => [id, [] as AvailabilityRow[]]));
-        for (const row of rows) byMonitor.get(row.monitorId)!.push(row);
+        const byMonitor = await this.queryHistory(scope, batch, start, now, loggedBefore).rows;
         for (const { id, changedAt } of batch) {
           const pending = now < (changedAt ?? -Infinity) + historyRetryWindow;
           result.set(id, series(byMonitor.get(id)!, start, false, pending));
@@ -321,8 +317,7 @@ export class Availability {
     await Promise.all(batches.map(async batch => {
       const { rows, startedAt } = this.queryHistory(scope, batch.map(({ id, historyRevision }) => ({ id, revision: historyRevision! })), start, now);
       try {
-        const rowsByMonitor = new Map(batch.map(({ id }) => [id, [] as AvailabilityRow[]]));
-        for (const row of await rows) rowsByMonitor.get(row.monitorId)!.push(row);
+        const rowsByMonitor = await rows;
         const revisions = currentRevisions();
         for (const { id, historyRevision, historyChangedAt } of batch) {
           if (!revisions.has(id)) { result.set(id, null); continue; }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import type { NotificationDestination } from './notification-jobs';
-import type { Monitor } from './monitor-configuration';
+import type { Monitor, timingDefaults as defaults } from './monitor-configuration';
 import type { createOperatorSession, SchedulePreview } from './operator-session';
 
 type EditorSession = Pick<ReturnType<typeof createOperatorSession>, 'preview' | 'cancelPreview' | 'run'>;
@@ -37,9 +37,8 @@ type EditorForm = {
 };
 
 // Self-contained: ui.tsx embeds this factory into the classic Operator script.
-export function createMonitorEditor(form: EditorForm, session: EditorSession, focusActions: (id: string | null) => void, reconcileNodes: (container: EditorControl, nodes: EditorControl[]) => void) {
+export function createMonitorEditor(form: EditorForm, session: EditorSession, focusActions: (id: string | null) => void, reconcileNodes: (container: EditorControl, nodes: EditorControl[]) => void, timingDefaults: typeof defaults) {
   const document = form.ownerDocument;
-  const timingDefaults = { intervalSeconds: 60, timeoutSeconds: 10, failureThreshold: 2, recoveryThreshold: 2, silenceSeconds: 180, recoverySpacingSeconds: 60, graceSeconds: 30 };
   type TimingField = keyof typeof timingDefaults;
   const durationFactors = { seconds: 1, minutes: 60, hours: 3600, days: 86400 };
   type DurationUnit = keyof typeof durationFactors;

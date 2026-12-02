@@ -7,29 +7,20 @@ export function notificationName(event: NotificationEvent) {
 
 export function describeNotification(event: NotificationEvent) {
   const iso = (at: number) => new Date(at).toISOString();
-  let summary: string;
-  let details: string[] = [];
+  const message = (summary: string, ...details: string[]) => ({ summary, lines: [iso(event.at), ...details] });
   switch (event.kind) {
     case "incident.opened":
-      summary = "Incident opened";
-      break;
+      return message("Incident opened");
     case "incident.recovered":
-      summary = "Incident recovered";
-      details = ["Opened " + iso(event.openedAt)];
-      break;
+      return message("Incident recovered", "Opened " + iso(event.openedAt));
     case "maintenance.started":
-      summary = "Maintenance started";
-      details = ["Scheduled end " + iso(event.endsAt)];
-      break;
+      return message("Maintenance started", "Scheduled end " + iso(event.endsAt));
     case "maintenance.updated":
-      summary = "Maintenance end time changed";
-      details = ["Previous end " + iso(event.previousEndsAt), "Scheduled end " + iso(event.endsAt)];
-      break;
-    case "maintenance.ended":
-      summary = event.reason === "early" ? "Maintenance ended early" : "Maintenance expired";
-      details = ["Started " + iso(event.startedAt)];
-      if (event.reason === "early") details.push("Scheduled end " + iso(event.endsAt));
-      break;
+      return message("Maintenance end time changed", "Previous end " + iso(event.previousEndsAt), "Scheduled end " + iso(event.endsAt));
+    case "maintenance.ended": {
+      const started = "Started " + iso(event.startedAt);
+      return event.reason === "early" ? message("Maintenance ended early", started, "Scheduled end " + iso(event.endsAt))
+        : message("Maintenance expired", started);
+    }
   }
-  return { summary, lines: [iso(event.at), ...details] };
 }
