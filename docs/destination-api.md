@@ -25,7 +25,13 @@ Create, read, and edit return a single JSON object with the saved destination.
 }
 ```
 
-`id` is an opaque string. `url` and `address` are the exact stored values. Treat webhook URLs as sensitive since they may contain credentials. Email destinations report `confirmed: false` until the recipient confirms the address. Confirmation tokens, delivery information, and Monitor assignments are excluded from the resource.
+`id` is an opaque string. `url` and `address` are the exact stored values. Treat webhook URLs and email addresses as sensitive. Webhook URLs may contain credentials. Email destinations report `confirmed: false` until the recipient confirms the address. Confirmation tokens, delivery information, and Monitor assignments are excluded from the resource.
+
+## List destinations
+
+`GET /api/v1/destinations` requires a Write API key or the installation secret and returns `200` with `{"destinations":[...]}` and `Cache-Control: no-store`. Each entry has the same fields and values as its individual GET response. An empty inventory returns `{"destinations":[]}`. Array order has no meaning.
+
+Each saved destination in the authenticated installation or hosted tenant appears once, including unused destinations and pending email destinations. Monitor assignments do not affect list membership. Use the returned IDs to import resources even before creating any Monitors.
 
 ## Create a destination
 

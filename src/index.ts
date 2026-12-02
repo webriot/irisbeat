@@ -1013,6 +1013,10 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     return destination ? destinationResource(destination) : null;
   }
 
+  listVersionedDestinations() {
+    return (this.read().destinations ?? []).map(destinationResource);
+  }
+
   private async changeDestination(id: string | null, update: DestinationUpdate | null, legacy: boolean, origin?: string,
     recordCreate?: (destination: NotificationDestination, confirmation?: ConfirmationJob) => void,
   ) {
@@ -2391,6 +2395,8 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     return destinationResponse(c, result, creating ? 201 : 200);
   };
   const versionedDestinationId = (c: Context<HttpEnv<E>>) => c.req.path.slice(versionedDestinationsPath.length + 1);
+  app.get(versionedDestinationsPath, async c => c.req.method === "GET"
+    ? c.json({ destinations: await c.get("context").listVersionedDestinations() }) : methodNotAllowed("GET, POST"));
   app.post(versionedDestinationsPath, readBody, async (c: Context<HttpEnv<E>>) => {
     const prepared = await prepareDestination(c, true);
     if (prepared instanceof Response) return prepared;
@@ -2398,7 +2404,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     return result === "idempotency-conflict" || (result && typeof result === "object")
       ? createResponse(result) : destinationError(result);
   });
-  app.all(versionedDestinationsPath, () => methodNotAllowed("POST"));
+  app.all(versionedDestinationsPath, () => methodNotAllowed("GET, POST"));
   app.get(versionedDestinationPath, async c => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const destination = await c.get("context").versionedDestination(versionedDestinationId(c));
