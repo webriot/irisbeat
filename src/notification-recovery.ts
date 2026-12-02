@@ -2,21 +2,16 @@
 import { DurableObject } from "cloudflare:workers";
 import { submitConfirmation } from "./email-confirmation-transport";
 import { submitAlertEmail } from "./email-transport";
-import type { AlertDestination, ConfirmationIdentity, ConfirmationJob, NotificationEligibility, NotificationQueueJob, TerminalNotificationJob } from "./notification-jobs";
+import type { NotificationDelivery } from "./index";
+import type { EmailBindings } from "./email-submission";
+import type { ConfirmationIdentity, NotificationQueueJob, TerminalNotificationJob } from "./notification-jobs";
 import type {
   DeadLetter, ExhaustionReason, NotificationDeliveryIdentity, SubmissionOutcome, SubmissionReport, TransportOutcome,
 } from "./notification-outcomes";
 import { submitWebhook } from "./webhook-transport";
 
-export type DeliveryBindings = {
-  EMAIL?: SendEmail;
-  EMAIL_FROM?: string;
-  NOTIFICATION_DELIVERY: {
-    resolveConfirmation(job: ConfirmationJob): Promise<{ address: string; url: string } | null>;
-    markConfirmationSubmitted(job: ConfirmationIdentity): Promise<void>;
-    resolveAlert(job: NotificationEligibility): Promise<AlertDestination | null>;
-    reportSubmission(job: NotificationDeliveryIdentity, report: SubmissionReport): Promise<void>;
-  };
+export type DeliveryBindings = EmailBindings & {
+  NOTIFICATION_DELIVERY: Pick<NotificationDelivery, "resolveConfirmation" | "markConfirmationSubmitted" | "resolveAlert" | "reportSubmission">;
   NOTIFICATION_DLQ: Pick<Queue<DeadLetter>, "send">;
 };
 

@@ -20,21 +20,15 @@ export function statusWindowEnd(now: number, interval: number) {
   return now - now % interval + interval;
 }
 
-function renderPublicPartial(scope: ViewScope, data: StatusProjection) {
-  if (!scope.startsWith("monitor/")) return renderViewPartial(scope, data, "public", false);
-  const id = scope.slice("monitor/".length);
-  return renderViewPartial(scope, { ...data, monitors: data.monitors.filter(monitor => monitor.id === id) }, "public", false);
-}
-
 export function renderStatus(resource: StatusRequest, data: StatusProjection, revision: number): StatusRender {
   if (resource === "/") return { body: statusPage(data), contentType: HTML };
   if (Array.isArray(resource)) return {
-    body: JSON.stringify({ revision, partials: resource.map(scope => ({ scope, ...renderPublicPartial(scope, data) })) }),
+    body: JSON.stringify({ revision, partials: resource.map(scope => ({ scope, ...renderViewPartial(scope, data, "public", false) })) }),
     contentType: "application/json",
   };
   const body = resource === "/api/status" ? statusJson(data) : resource === "snapshot" ? renderViewSnapshot(data, "public", false) : {
     revision,
-    ...renderPublicPartial(resource, data),
+    ...renderViewPartial(resource, data, "public", false),
   };
   return { body: JSON.stringify(body), contentType: "application/json" };
 }

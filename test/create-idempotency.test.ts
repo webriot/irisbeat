@@ -29,6 +29,17 @@ async function receipt(response: Response) {
   return { body: await response.text(), headers: [...response.headers] };
 }
 
+// Seed the 0.5.1 format independently of the current receipt writer.
+async function seedLegacyReceipt(endpoint: string, payload: unknown, result: { body: string; headers: Record<string, string>; confirmation?: unknown }) {
+  const context = env.MONITORING.getByName("personal");
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(payload)));
+  await runInDurableObject(context, (_instance, { storage }) => {
+    storage.sql.exec("INSERT INTO create_results (endpoint, key, digest, expiresAt, result) VALUES (?, ?, ?, ?, ?)",
+      endpoint, "upgrade", digest, Date.now() + 60_000, JSON.stringify({ status: 201, ...result }));
+  });
+  await evictDurableObject(context);
+}
+
 afterEach(async () => { vi.restoreAllMocks(); await reset(); });
 
 it("recovers the original Monitor response after eviction and an independent edit", async () => {
@@ -44,17 +55,9 @@ it("recovers the original Monitor response after eviction and an independent edi
 });
 
 it("replays a pre-upgrade Monitor receipt with its original Location after eviction", async () => {
-  const context = env.MONITORING.getByName("personal");
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(monitor)));
   const body = '{"id":"removed-monitor","kind":"heartbeat","name":"Nightly job"}';
   const location = monitors + "/removed-monitor";
-  await runInDurableObject(context, (_instance, { storage }) => {
-    storage.sql.exec("INSERT INTO create_results (endpoint, key, digest, expiresAt, result) VALUES (?, ?, ?, ?, ?)",
-      monitors, "upgrade", digest, Date.now() + 60_000, JSON.stringify({
-        status: 201, body, headers: { "Content-Type": "application/json", Location: location },
-      }));
-  });
-  await evictDurableObject(context);
+  await seedLegacyReceipt(monitors, monitor, { body, headers: { "Content-Type": "application/json", Location: location } });
   const response = await request(monitors, "POST", monitor, "upgrade");
   expect(response.status).toBe(201);
   expect(response.headers.get("Location")).toBe(location);
@@ -89,16 +92,9 @@ it("replays a pre-upgrade receipt and recovers its pending email invitation afte
   const [invitation] = await notifications.confirmationJobs();
   expect(invitation).toBeDefined();
   await captureNotifications();
-  const context = env.MONITORING.getByName("personal");
-  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(email)));
-  await runInDurableObject(context, (_instance, { storage }) => {
-    // Seed the 0.5.1 format independently of the current receipt writer.
-    storage.sql.exec("INSERT INTO create_results (endpoint, key, digest, expiresAt, result) VALUES (?, ?, ?, ?, ?)",
-      destinations, "upgrade", digest, Date.now() + 60_000, JSON.stringify({
-        status: 201, body: original.body, headers: { "Content-Type": "application/json" }, confirmation: invitation,
-      }));
+  await seedLegacyReceipt(destinations, email, {
+    body: original.body, headers: { "Content-Type": "application/json" }, confirmation: invitation,
   });
-  await evictDurableObject(context);
   const replay = () => request(destinations, "POST", email, "upgrade").then(receipt);
   expect(await replay()).toEqual(original);
   expect(await replay()).toEqual(original);

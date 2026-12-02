@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
+import { withTimeout } from "./with-timeout";
 import { CreateReceipts, monitorCollection, versionedDestinationsPath, type CreateEndpoint, type CreateResult, type IdempotencyRequest, type SavedCreateResult } from "./create-receipts";
 import { operatorPage, operatorScript, recipientAction, recipientPage, recipientScript, renderViewPartial, renderViewSnapshot, statusJson, styleSheet, themeScript, type StatusProjection } from "./ui";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
-import { calendar } from "./calendar";
-import { destinationPendingConfirmation, minimumCheckIntervalSeconds, MonitorConfigurations, monitorResource, timingDefaults, type Monitor, type MaintenanceWindow } from "./monitor-configuration";
+import { calendar, nextOccurrence } from "./calendar";
+import { configurationName, destinationPendingConfirmation, minimumCheckIntervalSeconds, MonitorConfigurations, monitorResource, monitorSettings, timingDefaults, type Monitor } from "./monitor-configuration";
 import { connect } from "cloudflare:sockets";
 import { parseEmailAddress, parseWebhook, type AlertDestination, type ConfirmationIdentity, type ConfirmationJob, type NewNotificationDestination, type NotificationDestination, type NotificationEligibility, type NotificationJob, type NotificationQueueJob } from "./notification-jobs";
 import type { NotificationDeliveryIdentity, SubmissionReport } from "./notification-outcomes";
@@ -134,6 +135,14 @@ type MutationAck = Pick<ViewHint, "revision" | "scopes">;
 type ViewClock = Record<ViewAudience, number> & { day?: number };
 type Ticket = { origin: string; contextId: string; permission: "reader" | "editor"; expiresAt: number; leaseEndsAt: number };
 
+function restoreMonitor(monitor: Monitor): Monitor {
+  monitor.kind ??= "http";
+  return {
+    ...timingDefaults, scheduleMode: "interval", ...monitor,
+    createdAt: monitor.createdAt ?? 0, lastSeen: monitor.lastSeen ?? null, recoveryReceiptAt: monitor.recoveryReceiptAt ?? null,
+  };
+}
+
 function publicMonitor(monitor: Monitor, paused: boolean) {
   const kind = monitor.kind ?? "http";
   return {
@@ -160,7 +169,7 @@ function createdResource(resource: { id: string }, collection?: CreateEndpoint):
 
 function createResponse(result: CreateResult | "idempotency-conflict") {
   return result === "idempotency-conflict"
-    ? Response.json({ error: "Idempotency-Key was already used for a different request" }, { status: 409 })
+    ? jsonError(409, "Idempotency-Key was already used for a different request")
     : new Response(result.body, result);
 }
 
@@ -178,32 +187,34 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
       if (state && this.currentConfirmation(state, job) && !await this.enqueueConfirmation(job)) return "retry";
       return "complete";
     });
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS api_keys (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, createdAt INTEGER NOT NULL,
-      expiresAt INTEGER, digest BLOB NOT NULL UNIQUE
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS notification_completions (
-      deliveryId TEXT PRIMARY KEY, expiresAt INTEGER NOT NULL
-    )`);
-    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS notification_completions_expiry ON notification_completions (expiresAt)");
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS notification_retries (
-      deliveryId TEXT PRIMARY KEY, attempt INTEGER NOT NULL, at INTEGER NOT NULL, expiresAt INTEGER NOT NULL
-    )`);
-    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS notification_retries_expiry ON notification_retries (expiresAt)");
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS incidents (
-      id TEXT PRIMARY KEY, monitorId TEXT NOT NULL, openedAt INTEGER NOT NULL, closedAt INTEGER
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS subscription_tickets (
-      token TEXT PRIMARY KEY, scope TEXT NOT NULL, expiresAt INTEGER NOT NULL
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS calendar_receipts (
-      monitorId TEXT NOT NULL, occurrence INTEGER NOT NULL, PRIMARY KEY (monitorId, occurrence)
-    )`);
-    ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS calendar_maintenance (
-      id INTEGER PRIMARY KEY, monitorId TEXT NOT NULL, startedAt INTEGER NOT NULL, endsAt INTEGER NOT NULL
-    )`);
-    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS calendar_maintenance_monitor ON calendar_maintenance (monitorId, endsAt)");
-    ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS incidents_opened ON incidents (openedAt DESC, id)");
+    ctx.storage.sql.exec(`
+      CREATE TABLE IF NOT EXISTS api_keys (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL, createdAt INTEGER NOT NULL,
+        expiresAt INTEGER, digest BLOB NOT NULL UNIQUE
+      );
+      CREATE TABLE IF NOT EXISTS notification_completions (
+        deliveryId TEXT PRIMARY KEY, expiresAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS notification_completions_expiry ON notification_completions (expiresAt);
+      CREATE TABLE IF NOT EXISTS notification_retries (
+        deliveryId TEXT PRIMARY KEY, attempt INTEGER NOT NULL, at INTEGER NOT NULL, expiresAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS notification_retries_expiry ON notification_retries (expiresAt);
+      CREATE TABLE IF NOT EXISTS incidents (
+        id TEXT PRIMARY KEY, monitorId TEXT NOT NULL, openedAt INTEGER NOT NULL, closedAt INTEGER
+      );
+      CREATE TABLE IF NOT EXISTS subscription_tickets (
+        token TEXT PRIMARY KEY, scope TEXT NOT NULL, expiresAt INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS calendar_receipts (
+        monitorId TEXT NOT NULL, occurrence INTEGER NOT NULL, PRIMARY KEY (monitorId, occurrence)
+      );
+      CREATE TABLE IF NOT EXISTS calendar_maintenance (
+        id INTEGER PRIMARY KEY, monitorId TEXT NOT NULL, startedAt INTEGER NOT NULL, endsAt INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS calendar_maintenance_monitor ON calendar_maintenance (monitorId, endsAt);
+      CREATE INDEX IF NOT EXISTS incidents_opened ON incidents (openedAt DESC, id);
+    `);
     if (this.renderInterval) {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS status_publication (
         kind TEXT NOT NULL, position INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (kind, position)
@@ -735,7 +746,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     if ("monitors" in stored) {
       const now = Date.now();
       const expireThrough = Math.max(at, now);
-      stored.monitors = stored.monitors.map(monitor => { monitor.kind ??= "http"; return { ...timingDefaults, scheduleMode: "interval", ...monitor, createdAt: monitor.createdAt ?? 0, lastSeen: monitor.lastSeen ?? null, recoveryReceiptAt: monitor.recoveryReceiptAt ?? null }; });
+      stored.monitors = stored.monitors.map(restoreMonitor);
       const migrated = this.migrateDestinations(stored);
       const expired = stored.monitors.flatMap(monitor => {
         const window = monitor.maintenance;
@@ -803,17 +814,10 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
       return stored;
     }
     const { monitor: legacyMonitor, ...context } = stored;
-    const pageName = legacyMonitor?.pageName ?? "Irisbeat";
-    const state: StoredContext = {
-      ...context,
-      pageName,
-      monitors: [],
-    };
-    // Preserve the legacy ID, detector progress and Incident identity on upgrade.
-    if (stored.monitor) {
-      stored.monitor.kind ??= "http";
-      const { pageName: _pageName, ...monitor } = stored.monitor;
-      state.monitors.push({ ...timingDefaults, scheduleMode: "interval", ...monitor, createdAt: monitor.createdAt ?? 0, lastSeen: monitor.lastSeen ?? null, recoveryReceiptAt: monitor.recoveryReceiptAt ?? null, published: true });
+    const state: StoredContext = { ...context, pageName: legacyMonitor?.pageName ?? "Irisbeat", monitors: [] };
+    if (legacyMonitor) {
+      const { pageName: _pageName, ...monitor } = legacyMonitor;
+      state.monitors.push(restoreMonitor({ ...monitor, published: true }));
     }
     this.migrateDestinations(state);
     this.ctx.storage.transactionSync(() => {
@@ -852,7 +856,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
           monitor.successes = 0;
           monitor.recoveryReceiptAt = null;
           if (monitor.scheduleMode === "calendar") {
-            monitor.nextDue = calendar(monitor.cron, monitor.timezone).next(Date.now())[0];
+            monitor.nextDue = nextOccurrence(monitor, Date.now());
             this.resetCalendarEvidence(monitor);
           }
         }
@@ -869,10 +873,10 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Enter a valid Calendar Schedule");
       const after = value.after === undefined ? Date.now() : value.after;
       if (typeof after !== "number" || !Number.isSafeInteger(after) || after < 0 || after > Date.UTC(9990, 0, 1)) throw new Error("Enter a valid preview timestamp");
-      const parsed = calendar(value.cron, value.timezone === undefined ? "UTC" : value.timezone);
+      const parsed = calendar(value.cron, value.timezone);
       if ("graceSeconds" in value && (typeof value.graceSeconds !== "number" || !Number.isInteger(value.graceSeconds) || value.graceSeconds < 1 || value.graceSeconds > 86400 || !await parsed.acceptsGraceAsync(value.graceSeconds, after)))
         throw new Error("Grace must be 1–86400 whole seconds and shorter than every occurrence gap");
-      const floor = minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS);
+      const floor = this.#intervalFloor;
       if (value.outbound === true && !await parsed.acceptsMinimumGap(floor, after))
         throw new Error(`Calendar occurrences must be at least ${floor} seconds apart`);
       return { cron: parsed.cron, timezone: parsed.timezone, explanation: parsed.explanation, occurrences: parsed.next(after, 3) };
@@ -881,8 +885,12 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     }
   }
 
+  get #intervalFloor() {
+    return minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS);
+  }
+
   private monitorConfigurations = new MonitorConfigurations({
-    minimumCheckIntervalSeconds: () => minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS),
+    minimumCheckIntervalSeconds: () => this.#intervalFloor,
     read: () => this.read(),
     commit: (state: StoredContext, previousName: string, previous?: Monitor, current?: Monitor) =>
       this.commitMonitorConfiguration(state, previousName, previous, current),
@@ -904,7 +912,9 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   async create(value: unknown, limit?: number) {
     if (value && typeof value === "object" && "destinationIds" in value &&
         (!Array.isArray(value.destinationIds) || value.destinationIds.length)) return undefined;
-    const result = await this.monitorConfigurations.create(value, limit);
+    const prepared = await this.monitorConfigurations.prepareCreate(value);
+    if (!prepared) return undefined;
+    const result = this.monitorConfigurations.createPrepared(prepared, limit);
     if (result === destinationPendingConfirmation) return undefined;
     return result ? result.ack : result;
   }
@@ -1082,13 +1092,17 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     } satisfies ConfirmationJob;
   }
 
-  private async enqueueConfirmation(job: ConfirmationJob) {
+  private enqueueConfirmation(job: ConfirmationJob) {
+    return this.sendNotificationBatch([job], { kind: job.kind });
+  }
+
+  private async sendNotificationBatch(jobs: NotificationQueueJob[], detail: { kind: string } | { eventId: string }) {
     try {
       if (!this.env.NOTIFICATION_QUEUE) throw new Error("Queue binding unavailable");
-      await this.env.NOTIFICATION_QUEUE.sendBatch([{ body: job }]);
+      await this.env.NOTIFICATION_QUEUE.sendBatch(jobs.map(body => ({ body })));
       return true;
     } catch {
-      console.error(JSON.stringify({ event: "notification_enqueue_failed", kind: job.kind }));
+      console.error(JSON.stringify({ event: "notification_enqueue_failed", ...detail }));
       return false;
     }
   }
@@ -1245,7 +1259,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   private checking = new Map<string, { maintenance: boolean; paused: boolean }>();
 
   async prepareOutboundCalendars() {
-    const floor = minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS);
+    const floor = this.#intervalFloor;
     if (floor === timingDefaults.intervalSeconds) return;
     const needsProof = (monitor: Monitor) => monitor.kind !== "heartbeat" && monitor.scheduleMode === "calendar" &&
       monitor.outboundCalendarFloor?.compatible !== false && monitor.outboundCalendarFloor?.seconds !== floor;
@@ -1303,7 +1317,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
       return;
     }
     if (this.checking.has(id) || at < attempt.nextDue || attempt.outboundCalendarFloor?.compatible === false) return;
-    const floor = minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS) * 1000;
+    const floor = this.#intervalFloor * 1000;
     const calendarMode = attempt.scheduleMode === "calendar";
     const earliest = calendarMode
       ? (attempt.lastOutboundCheckAt ?? attempt.lastResult?.at ?? -Infinity) + floor
@@ -1311,12 +1325,12 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
         attempt.lastOutboundCheckAt ?? -Infinity) + floor;
     if (at < earliest) {
       if (calendarMode) {
-        attempt.nextDue = calendar(attempt.cron, attempt.timezone).next(earliest - 1)[0];
+        attempt.nextDue = nextOccurrence(attempt, earliest - 1);
         this.ctx.storage.kv.put("context", state);
       }
       return;
     }
-    const nextDue = calendarMode ? calendar(attempt.cron, attempt.timezone).next(at)[0] : at + attempt.intervalSeconds * 1000;
+    const nextDue = calendarMode ? nextOccurrence(attempt, at) : at + attempt.intervalSeconds * 1000;
     // Cron timestamps anchor observations and recurrence. The target sees wall-clock starts.
     const startedAt = this.outboundStartTime(at);
     if (startedAt < (attempt.lastOutboundStartedAt ?? -Infinity) + floor) {
@@ -1332,8 +1346,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     attempt.lastOutboundStartedAt = startedAt;
     attempt.nextDue = nextDue;
     this.ctx.storage.kv.put("context", state);
-    const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), attempt.timeoutSeconds * 1000);
+    const timeoutMs = attempt.timeoutSeconds * 1000;
     let success = false;
     let socket: Socket | undefined;
     try {
@@ -1341,26 +1354,22 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
         const hostname = attempt.hostname.includes(":") ? `[${attempt.hostname}]` : attempt.hostname;
         socket = connect({ hostname, port: attempt.port });
         void socket.closed.catch(() => {});
-        await Promise.race([
-          socket.opened,
-          new Promise<never>((_resolve, reject) => {
-            controller.signal.addEventListener("abort", () => reject(new Error("TCP timeout")), { once: true });
-          }),
-        ]);
+        await withTimeout(socket.opened, timeoutMs, "TCP timeout");
         success = true;
       } else {
-        const response = await fetch(attempt.url, {
-          method: "GET",
-          signal: controller.signal,
-          redirect: "follow",
-        });
-        success = response.status >= 200 && response.status < 300;
-        await response.body?.cancel();
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const response = await fetch(attempt.url, { method: "GET", redirect: "follow", signal: controller.signal });
+          success = response.ok;
+          await response.body?.cancel();
+        } finally {
+          clearTimeout(timer);
+        }
       }
     } catch {
       success = false;
     } finally {
-      clearTimeout(timeout);
       if (socket) {
         // Native close can wait for connection establishment past our observation deadline.
         const closing = socket;
@@ -1394,7 +1403,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
         if (at <= deadline) return;
         const success = this.ctx.storage.sql.exec("SELECT 1 FROM calendar_receipts WHERE monitorId = ? AND occurrence = ?", id, occurrence).toArray().length > 0;
         const maintenance = this.ctx.storage.sql.exec("SELECT 1 FROM calendar_maintenance WHERE monitorId = ? AND startedAt <= ? AND endsAt > ? AND endsAt > startedAt LIMIT 1", id, deadline, occurrence).toArray().length > 0;
-        monitor.nextDue = calendar(monitor.cron, monitor.timezone).next(occurrence)[0];
+        monitor.nextDue = nextOccurrence(monitor, occurrence);
         const endedBetweenWindows = this.ctx.storage.sql.exec("SELECT 1 FROM calendar_maintenance WHERE monitorId = ? AND endsAt > ? AND endsAt <= ? LIMIT 1", id, monitor.lastResult?.at ?? monitor.createdAt, occurrence).toArray().length > 0;
         if (maintenance || endedBetweenWindows) { monitor.failures = 0; monitor.successes = 0; }
         await this.record(current, monitor, deadline, success, 1, monitor.recoveryThreshold, maintenance);
@@ -1497,12 +1506,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     }));
     // The storage output gate holds the Queue handoff until the transition is durable.
     for (let i = 0; i < jobs.length; i += 100) {
-      try {
-        if (!this.env.NOTIFICATION_QUEUE) throw new Error("Queue binding unavailable");
-        await this.env.NOTIFICATION_QUEUE.sendBatch(jobs.slice(i, i + 100).map(body => ({ body })));
-      } catch {
-        console.error(JSON.stringify({ event: "notification_enqueue_failed", eventId: event.id }));
-      }
+      await this.sendNotificationBatch(jobs.slice(i, i + 100), { eventId: event.id });
     }
   }
 
@@ -1611,7 +1615,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
     });
     monitor.lastSeen = at;
     if (monitor.scheduleMode === "calendar") {
-      const occurrence = current.paused ? Infinity : calendar(monitor.cron, monitor.timezone).next(at - monitor.graceSeconds * 1000 - 1)[0];
+      const occurrence = current.paused ? Infinity : nextOccurrence(monitor, at - monitor.graceSeconds * 1000 - 1);
       commitFreshness(occurrence <= at && occurrence >= monitor.nextDue ? occurrence : undefined);
     } else if (current.paused) {
       commitFreshness();
@@ -1688,17 +1692,18 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   }
 
   async status(operator = false, secrets = operator): Promise<StatusProjection> {
-    const at = Date.now();
-    const state = this.read(at);
-    const data = this.project(state, operator ? "operator" : "public", secrets, at);
-    return attachAvailability(data, await this.readAvailability(state, data, at, operator));
+    return this.statusWithHistory(operator ? "operator" : "public", secrets);
   }
 
   async versionedStatus() {
+    return statusJson(await this.statusWithHistory("versioned", false));
+  }
+
+  private async statusWithHistory(audience: "public" | "operator" | "versioned", secrets: boolean) {
     const at = Date.now();
     const state = this.read(at);
-    const data = this.project(state, "versioned", false, at);
-    return statusJson(attachAvailability(data, await this.readAvailability(state, data, at, true)));
+    const data = this.project(state, audience, secrets, at);
+    return attachAvailability(data, await this.readAvailability(state, data, at, audience !== "public"));
   }
 
   async readView(scope: ViewScope, audience: ViewAudience, minimum = 0) {
@@ -1733,21 +1738,13 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
       history: null as AvailabilityHistory | null,
       ...(secrets ? { destinationIds: (monitor.notificationSelections ?? []).map(selection => selection.destinationId) } : {}),
       ...(operator ? {
-        kind: monitor.kind,
-        ...(monitor.kind === "tcp" ? { hostname: monitor.hostname, port: monitor.port } : monitor.kind === "http" ? { url: monitor.url } : {}),
-        published: monitor.published,
-        scheduleMode: monitor.scheduleMode ?? "interval",
+        ...monitorSettings(monitor),
         ...(monitor.kind !== "heartbeat" && monitor.scheduleMode !== "calendar"
-          ? { effectiveIntervalSeconds: Math.max(monitor.intervalSeconds, minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS)) } : {}),
+          ? { effectiveIntervalSeconds: Math.max(monitor.intervalSeconds, this.#intervalFloor) } : {}),
         ...(monitor.kind !== "heartbeat" && monitor.scheduleMode === "calendar" ? {
           scheduleSuspended: monitor.outboundCalendarFloor?.compatible === false,
           ...(monitor.outboundCalendarFloor?.compatible === false ? { scheduleSuspensionFloorSeconds: monitor.outboundCalendarFloor.seconds } : {}),
         } : {}),
-        ...(monitor.scheduleMode === "calendar" ? { cron: monitor.cron, timezone: monitor.timezone ?? "UTC" } : {}),
-        ...(monitor.kind !== "heartbeat" || monitor.scheduleMode !== "calendar" ? { intervalSeconds: monitor.intervalSeconds } : {}), recoveryThreshold: monitor.recoveryThreshold,
-        ...(monitor.kind === "heartbeat"
-          ? monitor.scheduleMode === "calendar" ? { graceSeconds: monitor.graceSeconds } : { silenceSeconds: monitor.silenceSeconds, recoverySpacingSeconds: monitor.recoverySpacingSeconds }
-          : { timeoutSeconds: monitor.timeoutSeconds, failureThreshold: monitor.failureThreshold }),
       } : {}),
     }));
     const includeDestinations = secrets && (!scopes || scopes.includes("destinations"));
@@ -1759,7 +1756,7 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
         })),
         webhookUrl: legacy && legacy.channel === "webhook" ? legacy.url : null,
       } : {}),
-      ...(operator ? { minCheckIntervalSeconds: minimumCheckIntervalSeconds(this.env.MIN_CHECK_INTERVAL_SECONDS) } : {}),
+      ...(operator ? { minCheckIntervalSeconds: this.#intervalFloor } : {}),
       paused: !!state.paused,
       pageName: state.pageName,
       monitors,
@@ -1840,32 +1837,29 @@ function createWorker<E extends EngineEnv = EngineEnv>(adapter?: HostedAdapter<E
 
 export default createWorker();
 
+function deliveryContext(env: EngineEnv, id: string) {
+  if (/^[a-f0-9]{64}$/.test(id)) return env.MONITORING.get(env.MONITORING.idFromString(id));
+}
+
 export class NotificationDelivery extends WorkerEntrypoint<EngineEnv> {
   async resolveAlert(job: NotificationEligibility) {
-    if (!/^[a-f0-9]{64}$/.test(job.contextId)) return null;
-    return this.env.MONITORING.get(this.env.MONITORING.idFromString(job.contextId)).resolveAlert(job);
+    return await deliveryContext(this.env, job.contextId)?.resolveAlert(job) ?? null;
   }
 
   async resolveConfirmation(job: ConfirmationJob) {
-    if (!/^[a-f0-9]{64}$/.test(job.contextId)) return null;
-    return this.env.MONITORING.get(this.env.MONITORING.idFromString(job.contextId)).resolveConfirmation(job);
+    return await deliveryContext(this.env, job.contextId)?.resolveConfirmation(job) ?? null;
   }
 
   async markConfirmationSubmitted(job: ConfirmationIdentity) {
-    if (!/^[a-f0-9]{64}$/.test(job.contextId)) return;
-    await this.env.MONITORING.get(this.env.MONITORING.idFromString(job.contextId)).markConfirmationSubmitted(job);
+    await deliveryContext(this.env, job.contextId)?.markConfirmationSubmitted(job);
   }
 
   async resolveWebhook(job: NotificationEligibility) {
-    if (!/^[a-f0-9]{64}$/.test(job.contextId)) return null;
-    const context = this.env.MONITORING.get(this.env.MONITORING.idFromString(job.contextId));
-    return context.resolveWebhook(job);
+    return await deliveryContext(this.env, job.contextId)?.resolveWebhook(job) ?? null;
   }
 
   async reportSubmission(job: NotificationDeliveryIdentity, report: SubmissionReport) {
-    if (!/^[a-f0-9]{64}$/.test(job.contextId)) return;
-    const context = this.env.MONITORING.get(this.env.MONITORING.idFromString(job.contextId));
-    await context.reportSubmission(job, report);
+    await deliveryContext(this.env, job.contextId)?.reportSubmission(job, report);
   }
 }
 
@@ -1886,6 +1880,10 @@ type HttpEnv<E extends EngineEnv> = {
     emailOrigin: Promise<string | undefined>;
   };
 };
+
+function jsonError(status: number, error: string) {
+  return Response.json({ error }, { status });
+}
 
 function requestFailed(request: Request) {
   console.error(JSON.stringify({ event: "request_failed", path: new URL(request.url).pathname }));
@@ -1975,6 +1973,7 @@ async function readBoundedBody(request: Request, maxBytes = 4096) {
 }
 
 function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
+  type RequestContext = Context<HttpEnv<E>>;
   // Use URL.pathname as before: Hono's default path extraction normalizes encoded paths.
   const app = new Hono<HttpEnv<E>>({ getPath: request => new URL(request.url).pathname });
   app.notFound(() => new Response("Not found", { status: 404 }));
@@ -2003,55 +2002,53 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     await next();
   });
 
-  app.all("/heartbeat", async (c: Context<HttpEnv<E>>) => {
+  app.all("/heartbeat", async (c: RequestContext) => {
     if (!c.get("resolved")) return c.notFound();
     if (c.req.method !== "POST") return methodNotAllowed("POST");
     const accepted = await c.get("context").hostedHeartbeat(c.req.header("authorization") ?? "", Date.now());
     return new Response(null, { status: accepted ? 204 : 401 });
   });
-  app.all("/heartbeat/*", async (c: Context<HttpEnv<E>>) => {
+  app.all("/heartbeat/*", async (c: RequestContext) => {
     const resolved = c.get("resolved");
     const secret = resolved ? resolved.installationSecret : c.env.INSTALLATION_SECRET;
     if (resolved && !hasHostedInstallationSecret(secret)) return new Response(null, { status: 404 });
     if (!(await authorized(c.req.header("Authorization"), secret)))
-      return Response.json({ error: "Unauthorized" }, { status: 401 });
+      return jsonError(401, "Unauthorized");
     if (c.req.method !== "POST") return methodNotAllowed("POST");
     const accepted = await c.get("context").heartbeat(c.req.path.slice("/heartbeat/".length), Date.now());
     return new Response(null, { status: accepted ? 204 : 404 });
   });
 
   // Hono maps HEAD to GET internally; retain this application's existing method contract.
-  const getOnly: MiddlewareHandler<HttpEnv<E>> = async (c: Context<HttpEnv<E>>, next) => {
+  const getOnly: MiddlewareHandler<HttpEnv<E>> = async (c: RequestContext, next) => {
     if (c.req.method !== "GET") return c.notFound();
     await next();
   };
   // Request origin selects a Cache API zone. The trusted DO ID selects the tenant within it.
-  const edgeKey = (c: Context<HttpEnv<E>>, resource: string, version: string) => new Request(new URL(
+  const edgeKey = (c: RequestContext, resource: string, version: string) => new Request(new URL(
     `/.irisbeat-cache/v1/${c.get("context").id.toString()}/${encodeURIComponent(resource)}/${encodeURIComponent(version)}`, c.req.url
   ));
-  const publicRender = async (c: Context<HttpEnv<E>>, resource: StatusRequest, minimum = 0) => {
+  const publicRender = async (c: RequestContext, resource: StatusRequest, minimum = 0) => {
     const context = c.get("context");
     const cacheResource = Array.isArray(resource) ? "batch:" + resource.join(",") : resource;
     const keyFor = (revision: number, generation: number) => edgeKey(c, cacheResource,
       `${c.env.IRISBEAT_VERSION?.id ?? "source"}:published:${revision}:${generation}`);
     const publication = await context.statusPublicationRevision(resource, minimum);
-    if (publication.cacheSeconds && publication.revision < minimum) return c.text("Revision unavailable", 409);
-    if (publication.cacheSeconds) {
-      const cached = await readEdge(keyFor(publication.revision, publication.generation));
-      if (cached) return cachedRenderResponse(cached);
-    }
     if (!publication.cacheSeconds) {
       const live = await context.readLiveStatusRender(resource, minimum);
       return live ? renderResponse(live) : c.text("Revision unavailable", 409);
     }
+    if (publication.revision < minimum) return c.text("Revision unavailable", 409);
+    const cached = await readEdge(keyFor(publication.revision, publication.generation));
+    if (cached) return cachedRenderResponse(cached);
     const render = await context.readPublishedStatus(resource, minimum);
     if (!render) return c.text("Revision unavailable", 409);
     if (render.cacheable)
       await writeEdge(keyFor(render.revision, render.generation), render, publication.cacheSeconds);
     return renderResponse(render);
   };
-  app.get("/", getOnly, (c: Context<HttpEnv<E>>) => publicRender(c, "/"));
-  app.get("/api/status", getOnly, (c: Context<HttpEnv<E>>) =>
+  app.get("/", getOnly, (c: RequestContext) => publicRender(c, "/"));
+  app.get("/api/status", getOnly, (c: RequestContext) =>
     publicRender(c, c.req.header("Accept") === viewMediaType ? "snapshot" : "/api/status"));
   const versionedAuthorization = (required: ApiKeyRole | "installation"): MiddlewareHandler<HttpEnv<E>> => async (c, next) => {
     const resolved = c.get("resolved");
@@ -2062,7 +2059,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
       const role = required !== "installation" && authorization?.startsWith("Bearer " + apiKeyPrefix)
         ? await c.get("context").apiKeyRole(await credentialDigest(authorization)) : undefined;
       if (!role) return Response.json({ error: "Unauthorized" }, { status: 401, headers: { "WWW-Authenticate": "Bearer" } });
-      if (required === "write" && role !== "write") return Response.json({ error: "Forbidden" }, { status: 403 });
+      if (required === "write" && role !== "write") return jsonError(403, "Forbidden");
     }
     await next();
   };
@@ -2083,11 +2080,11 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     personal: asset({ body: operatorPage(false), contentType: HTML }),
     hosted: asset({ body: operatorPage(true), contentType: HTML }),
   };
-  app.get("/operator", getOnly, (c: Context<HttpEnv<E>>, next) => shell[c.get("resolved") ? "hosted" : "personal"](c, next));
+  app.get("/operator", getOnly, (c: RequestContext, next) => shell[c.get("resolved") ? "hosted" : "personal"](c, next));
   app.get("/app.css", getOnly, asset({ body: styleSheet, contentType: "text/css; charset=utf-8" }));
   app.get("/theme.js", getOnly, asset({ body: themeScript, contentType: "text/javascript; charset=utf-8" }));
   app.get("/operator.js", getOnly, asset({ body: operatorScript, contentType: "text/javascript; charset=utf-8" }));
-  const subscribe: MiddlewareHandler<HttpEnv<E>> = async (c: Context<HttpEnv<E>>) => {
+  const subscribe: MiddlewareHandler<HttpEnv<E>> = async (c: RequestContext) => {
     const url = new URL(c.req.url);
     if (!allowedSubscriptionOrigin(c.req.raw, true)) return new Response(null, { status: 403 });
     if (url.search || c.req.header("Sec-WebSocket-Protocol")) return new Response(null, { status: 400 });
@@ -2137,13 +2134,13 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     const resolved = c.get("resolved");
     if (path === rotationPath && !resolved) return c.notFound();
     const permission = resolved ? resolved.permission : await authorized(c.req.header("Authorization"), c.env.INSTALLATION_SECRET) ? "editor" : null;
-    if (!permission) return Response.json({ error: "Unauthorized" }, { status: 401 });
-    if (permission !== "editor" && c.req.method !== "GET" && path !== ticketPath) return Response.json({ error: "Forbidden" }, { status: 403 });
+    if (!permission) return jsonError(401, "Unauthorized");
+    if (permission !== "editor" && c.req.method !== "GET" && path !== ticketPath) return jsonError(403, "Forbidden");
     c.set("permission", permission);
     if (path !== ticketPath && path !== previewPath) await c.get("context").prepareOutboundCalendars();
     await next();
   });
-  const partial = async (c: Context<HttpEnv<E>>) => {
+  const partial = async (c: RequestContext) => {
     const operator = c.req.path.startsWith(operatorPartials);
     const prefix = operator ? operatorPartials : publicPartials;
     const batch = c.req.path === prefix;
@@ -2161,21 +2158,15 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     const { revision, data } = await c.get("context").readViews(scopes, audience, Number(minimum));
     if (revision < Number(minimum)) return c.text("Revision unavailable", 409);
     const emailConfigured = scopes.includes("destinations") && !!await confirmationOrigin(c);
-    const partials = scopes.map(scope => {
-      if (!scope.startsWith("monitor/")) return { scope, data: renderViewPartial(scope, data, audience, emailConfigured) };
-      const id = scope.slice("monitor/".length);
-      const monitor = data.monitors.find(monitor => monitor.id === id) ?? null;
-      const projection = { ...data, monitors: monitor ? [monitor] : [] };
-      return { scope, data: renderViewPartial(scope, projection, audience, emailConfigured) };
-    });
+    const partials = scopes.map(scope => ({ scope, data: renderViewPartial(scope, data, audience, emailConfigured) }));
     return batch ? c.json({ revision, permission: audience, partials })
       : c.json({ revision, ...partials[0].data, permission: audience });
   };
   for (const path of [publicPartials, publicPartials + "/:section", publicPartials + "/monitor/:id", ...operatorPartialPaths]) {
     app.get(path, getOnly, partial);
   }
-  app.get(readinessPath, getOnly, async (c: Context<HttpEnv<E>>) => {
-    if (c.get("permission") !== "editor") return Response.json({ error: "Forbidden" }, { status: 403 });
+  app.get(readinessPath, getOnly, async (c: RequestContext) => {
+    if (c.get("permission") !== "editor") return jsonError(403, "Forbidden");
     const result = await c.get("context").availabilityReadiness();
     return Response.json(result, { status: result.ready ? 200 : 503 });
   });
@@ -2185,17 +2176,13 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     const grant = await c.get("context").issueSubscriptionTicket(c.get("resolved")?.id ?? "personal", url.origin, c.get("permission"));
     return grant ? Response.json(grant) : new Response(null, { status: 503 });
   });
-  const readBody: MiddlewareHandler<HttpEnv<E>> = async (c: Context<HttpEnv<E>>, next) => {
+  const readBody: MiddlewareHandler<HttpEnv<E>> = async (c: RequestContext, next) => {
     const request = c.req.raw;
     const contentType = request.headers.get("Content-Type");
     const json = c.req.path.startsWith("/api/v1/")
       ? contentType?.split(";", 1)[0].trim().toLowerCase() === "application/json"
       : contentType?.startsWith("application/json");
-    if (!json)
-      return Response.json(
-        { error: "Use application/json" },
-        { status: 415 },
-      );
+    if (!json) return jsonError(415, "Use application/json");
     const maxBytes = [destinationsPath, versionedDestinationsPath].some(path =>
       c.req.path === path || c.req.path.startsWith(path + "/")) ? 16_384 : 4096;
     if (Number(request.headers.get("Content-Length")) > maxBytes)
@@ -2209,7 +2196,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
       const key = c.req.header("Idempotency-Key");
       if (key !== undefined) {
         if (key.includes(",") || !/^[!-~]{1,128}$/.test(key))
-          return Response.json({ error: "Invalid Idempotency-Key" }, { status: 400 });
+          return jsonError(400, "Invalid Idempotency-Key");
         const digest = await crypto.subtle.digest("SHA-256", body);
         const idempotency = { key, digest };
         const saved = await c.get("context").replayCreateResult(endpoint, idempotency);
@@ -2221,14 +2208,14 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     try {
       value = JSON.parse(new TextDecoder().decode(body));
     } catch {
-      return Response.json({ error: "Invalid JSON" }, { status: 400 });
+      return jsonError(400, "Invalid JSON");
     }
     c.set("value", value);
     await next();
   };
   app.get(apiKeysPath, async c => c.req.method === "GET"
     ? c.json({ keys: await c.get("context").listApiKeys() }) : methodNotAllowed("GET, POST"));
-  app.post(apiKeysPath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.post(apiKeysPath, readBody, async (c: RequestContext) => {
     const issued = await c.get("context").issueApiKey(c.get("value"));
     return issued ? c.json(issued, 201) : c.json({ error: "Invalid API key name, role or expiry" }, 400);
   });
@@ -2239,27 +2226,27 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   app.all(apiKeysPath, () => methodNotAllowed("GET, POST"));
   app.all(apiKeyPath, () => methodNotAllowed("DELETE"));
   // IDs are opaque: read the original path rather than Hono's decoded params.
-  const monitorId = (c: Context<HttpEnv<E>>) => c.req.path.split("/")[4];
+  const monitorId = (c: RequestContext) => c.req.path.split("/")[4];
   const monitorResourcePath = monitorCollection + "/:id";
   for (const path of [monitorCollection, monitorResourcePath]) app.use(path, versionedAuthorization("write"));
-  const invalidMonitor = () => Response.json({ error: "Invalid Monitor configuration" }, { status: 400 });
+  const invalidMonitor = () => jsonError(400, "Invalid Monitor configuration");
   const pendingAssignment = () => Response.json({
     error: "An email destination is awaiting confirmation",
     code: destinationPendingConfirmation,
   }, { status: 400 });
-  const missingMonitor = () => Response.json({ error: "Monitor not found" }, { status: 404 });
+  const missingMonitor = () => jsonError(404, "Monitor not found");
   app.get(monitorResourcePath, async c => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const monitor = await c.get("context").readMonitorResource(monitorId(c));
     return monitor ? Response.json(monitor) : missingMonitor();
   });
-  app.post(monitorCollection, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.post(monitorCollection, readBody, async (c: RequestContext) => {
     const monitor = await c.get("context").createMonitorResource(c.get("value"), c.get("idempotency"), c.get("resolved")?.monitorLimit);
-    if (monitor === null) return Response.json({ error: "Monitor allowance reached" }, { status: 409 });
+    if (monitor === null) return jsonError(409, "Monitor allowance reached");
     if (monitor === destinationPendingConfirmation) return pendingAssignment();
     return monitor ? createResponse(monitor) : invalidMonitor();
   });
-  app.patch(monitorResourcePath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.patch(monitorResourcePath, readBody, async (c: RequestContext) => {
     const value = c.get("value");
     if (value && typeof value === "object" && "destinationChanges" in value) return invalidMonitor();
     const monitor = await c.get("context").editMonitorResource(monitorId(c), value);
@@ -2275,55 +2262,55 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   app.all(monitorResourcePath, () => methodNotAllowed("GET, PATCH, DELETE"));
 
   for (const path of ["/api/operator", "/api/operator/webhook", "/api/operator/monitors", destinationsPath]) {
-    app.get(path, async (c: Context<HttpEnv<E>>) => {
+    app.get(path, async (c: RequestContext) => {
       if (c.req.method !== "GET")
         return methodNotAllowed(path === "/api/operator/monitors" || path === destinationsPath ? "GET, POST" : "GET, PUT");
       return operatorSnapshot(c);
     });
   }
-  app.post(rotationPath, async (c: Context<HttpEnv<E>>) => {
+  app.post(rotationPath, async (c: RequestContext) => {
     const result = await c.get("context").rotateHeartbeatSecret(monitorId(c));
-    return result ? Response.json(result) : Response.json({ error: "Monitor not found" }, { status: 404 });
+    return result ? Response.json(result) : missingMonitor();
   });
-  app.delete(maintenancePath, async (c: Context<HttpEnv<E>>) => {
+  app.delete(maintenancePath, async (c: RequestContext) => {
     const result = await c.get("context").maintenance(monitorId(c), null, true);
-    return result ? operatorMutationResponse(c, result) : Response.json({ error: "Monitor not found" }, { status: 404 });
+    return result ? operatorMutationResponse(c, result) : missingMonitor();
   });
-  app.delete(monitorPath, async (c: Context<HttpEnv<E>>) => {
+  app.delete(monitorPath, async (c: RequestContext) => {
     const result = await c.get("context").remove(monitorId(c));
-    return result ? operatorMutationResponse(c, result) : Response.json({ error: "Monitor not found" }, { status: 404 });
+    return result ? operatorMutationResponse(c, result) : missingMonitor();
   });
-  app.put("/api/operator/webhook", readBody, async (c: Context<HttpEnv<E>>) => {
+  app.put("/api/operator/webhook", readBody, async (c: RequestContext) => {
     const value = c.get("value");
     const url = value && typeof value === "object" ? (value as Record<string, unknown>).url : undefined;
     const destination = parseWebhook(url);
-    if (destination === undefined) return Response.json({ error: "Enter an HTTPS webhook URL" }, { status: 400 });
+    if (destination === undefined) return jsonError(400, "Enter an HTTPS webhook URL");
     return destinationResponse(c, await c.get("context").configureDestination(null, destination ? { channel: "webhook", url: destination } : null, true));
   });
   function destinationError(result: DestinationError | null) {
-    if (result === "unconfigured") return Response.json({ error: "Email sending is unavailable" }, { status: 503 });
-    if (result === "duplicate") return Response.json({ error: "This inbox is already a destination" }, { status: 409 });
-    if (result === "duplicate-name") return Response.json({ error: "A destination with this name already exists" }, { status: 409 });
-    if (result === "paused") return Response.json({ error: "Confirmation is paused" }, { status: 409 });
-    if (result === "cooldown") return Response.json({ error: "Wait five minutes between confirmations for this inbox" }, { status: 429 });
-    return Response.json({ error: "Destination not found" }, { status: 404 });
+    if (result === "unconfigured") return jsonError(503, "Email sending is unavailable");
+    if (result === "duplicate") return jsonError(409, "This inbox is already a destination");
+    if (result === "duplicate-name") return jsonError(409, "A destination with this name already exists");
+    if (result === "paused") return jsonError(409, "Confirmation is paused");
+    if (result === "cooldown") return jsonError(429, "Wait five minutes between confirmations for this inbox");
+    return jsonError(404, "Destination not found");
   }
-  function destinationResponse(c: Context<HttpEnv<E>>, result: MutationAck | DestinationError | null, status = 200) {
+  function destinationResponse(c: RequestContext, result: MutationAck | DestinationError | null, status = 200) {
     return result && typeof result === "object" ? operatorMutationResponse(c, result, status) : destinationError(result);
   }
   async function parseDestinationUpdate(value: unknown, creating: boolean, readSaved?: () => Promise<NotificationDestination | null>): Promise<DestinationUpdate | Response> {
     const fields = value && typeof value === "object" ? value as Record<string, unknown> : {};
     const name = typeof fields.name === "string" ? fields.name.trim() : undefined;
     if (fields.name !== undefined && (!name || name.length > 120 || /[\r\n]/.test(name)))
-      return Response.json({ error: "Enter a destination name of up to 120 characters on one line" }, { status: 400 });
+      return jsonError(400, "Enter a destination name of up to 120 characters on one line");
     if (!creating && name && fields.channel === undefined && fields.url === undefined && fields.address === undefined)
       return { name };
     if (fields.channel === "email") {
       const address = parseEmailAddress(fields.address);
-      if (!address) return Response.json({ error: "Enter an email address" }, { status: 400 });
+      if (!address) return jsonError(400, "Enter an email address");
       return { channel: "email", address, name };
     }
-    const invalidWebhook = () => Response.json({ error: "Enter an HTTPS webhook URL" }, { status: 400 });
+    const invalidWebhook = () => jsonError(400, "Enter an HTTPS webhook URL");
     if (fields.channel !== undefined && fields.channel !== "webhook") return invalidWebhook();
     const normalized = parseWebhook(fields.url);
     // A saved webhook can exceed the input limit after Discord normalization.
@@ -2331,14 +2318,14 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     const url = saved?.channel === "webhook" && saved.url === fields.url ? saved.url : normalized;
     return url ? { channel: "webhook", url, name } : invalidWebhook();
   }
-  const prepareDestination = async (c: Context<HttpEnv<E>>, creating: boolean, versionedId?: string) => {
+  const prepareDestination = async (c: RequestContext, creating: boolean, versionedId?: string) => {
     const destination = await parseDestinationUpdate(c.get("value"), creating,
       versionedId === undefined ? undefined : () => c.get("context").versionedDestination(versionedId));
     if (destination instanceof Response) return destination;
     const origin = "channel" in destination && destination.channel === "email" ? await confirmationOrigin(c) : undefined;
     return { destination, origin };
   };
-  const saveDestination = async (c: Context<HttpEnv<E>>) => {
+  const saveDestination = async (c: RequestContext) => {
     const creating = c.req.method === "POST";
     const prepared = await prepareDestination(c, creating);
     if (prepared instanceof Response) return prepared;
@@ -2346,10 +2333,10 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     const result = await c.get("context").configureDestination(creating ? null : monitorId(c), destination, false, origin);
     return destinationResponse(c, result, creating ? 201 : 200);
   };
-  const versionedDestinationId = (c: Context<HttpEnv<E>>) => c.req.path.slice(versionedDestinationsPath.length + 1);
+  const versionedDestinationId = (c: RequestContext) => c.req.path.slice(versionedDestinationsPath.length + 1);
   app.get(versionedDestinationsPath, async c => c.req.method === "GET"
     ? c.json({ destinations: await c.get("context").listVersionedDestinations() }) : methodNotAllowed("GET, POST"));
-  app.post(versionedDestinationsPath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.post(versionedDestinationsPath, readBody, async (c: RequestContext) => {
     const prepared = await prepareDestination(c, true);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").createDestinationResource(prepared.destination, prepared.origin, c.get("idempotency"));
@@ -2362,7 +2349,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     const destination = await c.get("context").versionedDestination(versionedDestinationId(c));
     return destination ? c.json(destination) : destinationError(null);
   });
-  app.patch(versionedDestinationPath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.patch(versionedDestinationPath, readBody, async (c: RequestContext) => {
     const id = versionedDestinationId(c);
     const prepared = await prepareDestination(c, false, id);
     if (prepared instanceof Response) return prepared;
@@ -2383,41 +2370,40 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   app.delete(destinationPath, async c => {
     return destinationResponse(c, await c.get("context").configureDestination(monitorId(c), null));
   });
-  app.put(maintenancePath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.put(maintenancePath, readBody, async (c: RequestContext) => {
     const result = await c.get("context").maintenance(monitorId(c), c.get("value"));
-    if (result === undefined) return Response.json({ error: "Enter a future end time in epoch milliseconds" }, { status: 400 });
-    return result ? operatorMutationResponse(c, result) : Response.json({ error: "Monitor not found" }, { status: 404 });
+    if (result === undefined) return jsonError(400, "Enter a future end time in epoch milliseconds");
+    return result ? operatorMutationResponse(c, result) : missingMonitor();
   });
-  app.post(previewPath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.post(previewPath, readBody, async (c: RequestContext) => {
     const result = await c.get("context").previewSchedule(c.get("value"));
     return Response.json(result, { status: "error" in result ? 400 : 200 });
   });
-  app.patch(monitorPath, readBody, async (c: Context<HttpEnv<E>>) => {
+  app.patch(monitorPath, readBody, async (c: RequestContext) => {
     const result = await c.get("context").edit(monitorId(c), c.get("value"));
-    if (result === undefined) return Response.json({ error: "Enter valid Monitor settings and an HTTP(S)/TCP target or Heartbeat settings; type cannot change" }, { status: 400 });
-    return result ? operatorMutationResponse(c, result, 200, `monitor/${monitorId(c)}`) : Response.json({ error: "Monitor not found" }, { status: 404 });
+    if (result === undefined) return jsonError(400, "Enter valid Monitor settings and an HTTP(S)/TCP target or Heartbeat settings; type cannot change");
+    return result ? operatorMutationResponse(c, result, 200, `monitor/${monitorId(c)}`) : missingMonitor();
   });
-  app.post("/api/operator/monitors", readBody, async (c: Context<HttpEnv<E>>) => {
+  app.post("/api/operator/monitors", readBody, async (c: RequestContext) => {
     const value = c.get("value");
     const result = await c.get("context").create(value, c.get("resolved")?.monitorLimit);
     if (result === undefined)
-      return Response.json({ error: "Enter a Monitor name and HTTP(S)/TCP target or Heartbeat settings" }, { status: 400 });
-    return result ? operatorMutationResponse(c, result, 201) : Response.json({ error: "Monitor allowance reached" }, { status: 409 });
+      return jsonError(400, "Enter a Monitor name and HTTP(S)/TCP target or Heartbeat settings");
+    return result ? operatorMutationResponse(c, result, 201) : jsonError(409, "Monitor allowance reached");
   });
-  app.put("/api/operator", readBody, async (c: Context<HttpEnv<E>>) => {
+  app.put("/api/operator", readBody, async (c: RequestContext) => {
     const value = c.get("value");
     const context = c.get("context");
     if (value && typeof value === "object" && Object.keys(value).length === 1 && "pageName" in value) {
-      const pageName = value.pageName;
-      if (typeof pageName !== "string" || !pageName.trim() || pageName.length > 120)
-        return Response.json({ error: "Enter a page name" }, { status: 400 });
-      const ack = (await context.configure({ pageName: pageName.trim() }))!;
+      const pageName = configurationName(value.pageName);
+      if (!pageName) return jsonError(400, "Enter a page name");
+      const ack = (await context.configure({ pageName }))!;
       return operatorMutationResponse(c, ack, 200, "page");
     }
-    if (c.get("resolved")) return Response.json({ error: "Use the Monitor collection" }, { status: 400 });
+    if (c.get("resolved")) return jsonError(400, "Use the Monitor collection");
     const result = await context.configure(value, c.get("selectedMonitorId"));
-    if (result === undefined) return Response.json({ error: "Enter a page name, Monitor name and HTTP(S)/TCP target or Heartbeat settings; type cannot change" }, { status: 400 });
-    return result ? operatorMutationResponse(c, result) : Response.json({ error: "Monitor changed; reload before saving" }, { status: 409 });
+    if (result === undefined) return jsonError(400, "Enter a page name, Monitor name and HTTP(S)/TCP target or Heartbeat settings; type cannot change");
+    return result ? operatorMutationResponse(c, result) : jsonError(409, "Monitor changed; reload before saving");
   });
   for (const path of operatorPaths) app.all(path, () => methodNotAllowed(
     path === readinessPath ? "GET" : (path === rotationPath || path === previewPath) ? "POST" : path === maintenancePath ? "PUT, DELETE" : path === monitorPath ? "PATCH, DELETE" : path === destinationPath ? "PUT, DELETE" : (path === "/api/operator/monitors" || path === destinationsPath) ? "GET, POST" : "GET, PUT",

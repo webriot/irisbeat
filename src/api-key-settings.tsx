@@ -8,6 +8,9 @@ export function ApiKeySettings() {
     <p id="api-key-list-status" class="api-key-feedback" role="status" tabindex={-1}></p>
     <button id="retry-api-keys" type="button" hidden>Retry API key refresh</button>
     <ul id="api-key-rows" aria-label="API keys"></ul>
+    <template id="api-key-row">
+      <li class="ledger-row"><div><strong></strong><div class="api-key-meta"></div></div><button type="button" class="danger">Revoke</button></li>
+    </template>
     <p id="no-api-keys" hidden>No API keys</p>
 
     <dialog id="api-key-issue" class="operator-dialog" aria-labelledby="api-key-issue-heading">
@@ -107,31 +110,21 @@ function createApiKeySettings(session) {
       key.role === uncertainIssue.role && key.expiresAt === (uncertainIssue.expiresAt ?? null);
   }
 
+  function span(label) {
+    const element = document.createElement('span');
+    element.textContent = label;
+    return element;
+  }
+
   function renderKeys() {
     rows.replaceChildren(...keys.map(key => {
-      const row = document.createElement('li');
-      row.className = 'ledger-row';
-      const details = document.createElement('div');
-      const title = document.createElement('strong');
-      title.textContent = key.name;
-      const meta = document.createElement('div');
-      meta.className = 'api-key-meta';
-      const role = document.createElement('span');
-      role.textContent = key.role === 'write' ? 'Write' : 'Read';
-      const expiration = key.expiresAt === null ? document.createElement('span') :
-        timestamp(key.expiresAt <= Date.now() ? 'Expired' : 'Expires', key.expiresAt);
-      if (key.expiresAt === null) expiration.textContent = 'No expiry';
-      meta.append(role, expiration, timestamp('Issued', key.createdAt));
-      if (possibleMatch(key)) {
-        const match = document.createElement('span');
-        match.textContent = 'Possible match';
-        meta.append(match);
-      }
-      details.append(title, meta);
-      const button = document.createElement('button');
-      button.type = 'button';
-      button.className = 'danger';
-      button.textContent = 'Revoke';
+      const row = byId('api-key-row').content.firstElementChild.cloneNode(true);
+      row.querySelector('strong').textContent = key.name;
+      const meta = row.querySelector('.api-key-meta');
+      meta.append(span(key.role === 'write' ? 'Write' : 'Read'), key.expiresAt === null ? span('No expiry') :
+        timestamp(key.expiresAt <= Date.now() ? 'Expired' : 'Expires', key.expiresAt), timestamp('Issued', key.createdAt));
+      if (possibleMatch(key)) meta.append(span('Possible match'));
+      const button = row.querySelector('button');
       button.setAttribute('aria-label', 'Revoke ' + key.name);
       button.onclick = () => {
         selected = key;
@@ -140,7 +133,6 @@ function createApiKeySettings(session) {
         revoke.showModal();
         cancelRevoke.focus();
       };
-      row.append(details, button);
       return row;
     }));
     byId('no-api-keys').hidden = keys.length !== 0;

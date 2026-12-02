@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { calendar, type Schedule } from "./calendar";
+import { calendar, nextOccurrence, type Schedule } from "./calendar";
 import { selectableDestination, type NotificationDestination, type NotificationSelection } from "./notification-jobs";
 
 export const destinationPendingConfirmation = "destination_pending_confirmation";
@@ -13,7 +13,7 @@ export const timingDefaults = {
   recoverySpacingSeconds: 60,
   graceSeconds: 30,
 };
-const timingBounds = {
+export const timingBounds = {
   intervalSeconds: [60, 86_400],
   timeoutSeconds: [1, 60],
   failureThreshold: [1, 100],
@@ -30,7 +30,13 @@ export function minimumCheckIntervalSeconds(value: string | number | undefined) 
     throw new Error("MIN_CHECK_INTERVAL_SECONDS must be a whole number from 60 to 86400");
   return seconds;
 }
+export function configurationName(value: unknown) {
+  return typeof value === "string" && value.length <= 120 ? value.trim() : "";
+}
+
 type Timing = typeof timingDefaults;
+const timingFields = Object.keys(timingDefaults) as (keyof Timing)[];
+const patchFields = new Set(["name", "kind", "url", "hostname", "port", "published", "scheduleMode", "cron", "timezone", "destinationIds", "destinationChanges", ...timingFields]);
 type Target =
   | { kind: "http"; url: string; hostname?: never; port?: never }
   | { kind: "tcp"; hostname: string; port: number; url?: never }
@@ -38,7 +44,6 @@ type Target =
 type MonitorConfiguration = { name: string; published?: boolean } & Target & Partial<Timing> & Schedule;
 type PreparedMonitorCreate = { configuration: MonitorConfiguration; destinationIds?: string[] };
 type ScheduleConfiguration = Pick<MonitorConfiguration, "kind" | "scheduleMode" | "cron" | "timezone" | "graceSeconds">;
-type Configuration = MonitorConfiguration & { pageName: string };
 
 type CheckResult = { at: number; outcome: "success" | "failure" | "maintenance" };
 export type MaintenanceWindow = { startedAt: number; endsAt: number };
@@ -65,14 +70,13 @@ export type Monitor = MonitorConfiguration & Timing & {
   notificationSelections?: NotificationSelection[];
 };
 
-export function monitorResource(monitor: Monitor) {
+export function monitorSettings(monitor: Monitor) {
   const common = {
     id: monitor.id,
     name: monitor.name,
     published: monitor.published,
     scheduleMode: monitor.scheduleMode ?? "interval",
     recoveryThreshold: monitor.recoveryThreshold,
-    destinationIds: (monitor.notificationSelections ?? []).map(selection => selection.destinationId),
     ...(monitor.scheduleMode === "calendar"
       ? { cron: monitor.cron, timezone: monitor.timezone ?? "UTC" } : {}),
   };
@@ -93,6 +97,10 @@ export function monitorResource(monitor: Monitor) {
   return monitor.kind === "tcp"
     ? { ...outbound, kind: monitor.kind, hostname: monitor.hostname, port: monitor.port }
     : { ...outbound, kind: monitor.kind, url: monitor.url };
+}
+
+export function monitorResource(monitor: Monitor) {
+  return { ...monitorSettings(monitor), destinationIds: (monitor.notificationSelections ?? []).map(selection => selection.destinationId) };
 }
 
 // Internal synchronous operations owned by MonitoringContext. Only Calendar validation may yield.
@@ -132,46 +140,38 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
   }
 
   async configure(value: unknown, expectedMonitorId: string | null = null) {
-    // Validation yields: re-read and reparse before committing, retaining this request’s proofs.
+    if (!value || typeof value !== "object") return undefined;
+    const fields = value as Record<string, unknown>;
+    const renameOnly = Object.keys(fields).length === 1 && "pageName" in fields;
     const proofs = new Set<string>();
     for (;;) {
-      if (!value || typeof value !== "object") return undefined;
-      const fields = value as Record<string, unknown>;
       const state = this.runtime.read();
-      let configuration: Configuration | { pageName: string };
-      let validatedSchedule = false;
-      if (Object.keys(fields).length === 1 && "pageName" in fields) {
-        if (typeof fields.pageName !== "string" || !fields.pageName.trim() || fields.pageName.length > 120) return undefined;
-        configuration = { pageName: fields.pageName.trim() };
-      } else {
-        // Keep the original single-Monitor save contract for existing clients.
-        const monitor = state.monitors[0];
-        // A legacy save must never move to a sibling while the request is in flight.
-        if ((monitor?.id ?? null) !== expectedMonitorId) return null;
-        const schedule = monitor?.scheduleMode === "calendar" && fields.scheduleMode === undefined
-          ? { scheduleMode: monitor.scheduleMode, cron: monitor.cron, timezone: monitor.timezone } : {};
-        const grace = monitor?.kind === "heartbeat" && (fields.scheduleMode ?? monitor.scheduleMode) === "calendar" ? { graceSeconds: monitor.graceSeconds } : {};
-        const parsed = parseConfiguration({ ...schedule, ...grace, ...fields }, monitor?.kind, monitor);
-        if (!parsed || !validKindFields({ ...fields, scheduleMode: parsed.scheduleMode ?? "interval" }, parsed.kind) || (monitor && monitor.kind !== parsed.kind) || !this.validInterval(parsed, monitor)) return undefined;
-        const proof = this.scheduleProof(parsed, fields, monitor);
-        if (proof && !proofs.has(proof)) {
-          if (!await this.acceptsProof(parsed)) return undefined;
-          proofs.add(proof);
-          continue;
-        }
-        validatedSchedule = proof !== null;
-        configuration = parsed;
-      }
+      const monitor = state.monitors[0];
+      // Calendar validation may yield. A legacy save must still target its original Monitor.
+      if (!renameOnly && (monitor?.id ?? null) !== expectedMonitorId) return null;
       const previousName = state.pageName;
-      const previous = "kind" in configuration && state.monitors[0] ? { ...state.monitors[0] } : undefined;
-      if ("kind" in configuration) {
-        const { pageName: _pageName, ...settings } = configuration;
-        const monitor = state.monitors[0];
-        if (monitor) this.applyEdit(monitor, settings, validatedSchedule);
-        else state.monitors.push(this.newMonitor(settings));
+      const pageName = configurationName(fields.pageName);
+      if (!pageName) return undefined;
+      if (renameOnly) {
+        state.pageName = pageName;
+        return this.runtime.commit(state, previousName);
       }
-      state.pageName = configuration.pageName;
-      return this.runtime.commit(state, previousName, previous, "kind" in configuration ? state.monitors[0] : undefined);
+      const schedule = monitor?.scheduleMode === "calendar" && fields.scheduleMode === undefined
+        ? { scheduleMode: monitor.scheduleMode, cron: monitor.cron, timezone: monitor.timezone } : {};
+      const grace = monitor?.kind === "heartbeat" && (fields.scheduleMode ?? monitor.scheduleMode) === "calendar" ? { graceSeconds: monitor.graceSeconds } : {};
+      const parsed = parseConfiguration({ ...schedule, ...grace, ...fields }, monitor, monitor?.kind);
+      if (!parsed || !validKindFields({ ...fields, scheduleMode: parsed.scheduleMode ?? "interval" }, parsed.kind) || (monitor && monitor.kind !== parsed.kind) || !this.validInterval(parsed, monitor)) return undefined;
+      const proof = this.scheduleProof(parsed, fields, monitor);
+      if (proof && !proofs.has(proof)) {
+        if (!await this.acceptsProof(parsed)) return undefined;
+        proofs.add(proof);
+        continue;
+      }
+      const previous = monitor && { ...monitor };
+      if (monitor) this.applyEdit(monitor, parsed, proof !== null);
+      else state.monitors.push(this.newMonitor(parsed));
+      state.pageName = pageName;
+      return this.runtime.commit(state, previousName, previous, state.monitors[0]);
     }
   }
 
@@ -180,7 +180,7 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
       ? this.runtime.minimumCheckIntervalSeconds() : timingDefaults.intervalSeconds;
     return { ...timingDefaults, intervalSeconds, scheduleMode: "interval", ...configuration, id: crypto.randomUUID(), published: configuration.published ?? true, state: "unknown", lastResult: null,
       ...(configuration.kind !== "heartbeat" && configuration.scheduleMode === "calendar" ? { outboundCalendarFloor: this.compatibleFloor() } : {}),
-      failures: 0, successes: 0, nextDue: configuration.scheduleMode === "calendar" ? calendar(configuration.cron, configuration.timezone).next(Date.now())[0] : 0, createdAt: Date.now(), lastSeen: null, recoveryReceiptAt: null };
+      failures: 0, successes: 0, nextDue: configuration.scheduleMode === "calendar" ? nextOccurrence(configuration, Date.now()) : 0, createdAt: Date.now(), lastSeen: null, recoveryReceiptAt: null };
   }
 
   async prepareCreate(value: unknown): Promise<PreparedMonitorCreate | undefined> {
@@ -191,12 +191,6 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
     if (destinationIds === null) return undefined;
     if (this.scheduleProof(configuration, configuration) && !await this.acceptsProof(configuration)) return undefined;
     return { configuration, destinationIds };
-  }
-
-  async create(value: unknown, limit?: number) {
-    const prepared = await this.prepareCreate(value);
-    if (!prepared) return undefined;
-    return this.createPrepared(prepared, limit);
   }
 
   createPrepared({ configuration, destinationIds }: PreparedMonitorCreate, limit?: number,
@@ -272,7 +266,7 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
       if (monitor.scheduleMode === "interval") { delete monitor.cron; delete monitor.timezone; delete monitor.outboundCalendarFloor; }
       monitor.recoveryReceiptAt = null;
       monitor.scheduleRevision = (monitor.scheduleRevision ?? 0) + 1;
-      monitor.nextDue = monitor.scheduleMode === "calendar" ? calendar(monitor.cron, monitor.timezone).next(Date.now())[0] : Date.now() + monitor.intervalSeconds * 1000;
+      monitor.nextDue = monitor.scheduleMode === "calendar" ? nextOccurrence(monitor, Date.now()) : Date.now() + monitor.intervalSeconds * 1000;
       monitor.failures = 0;
       monitor.successes = 0;
       return;
@@ -303,13 +297,10 @@ function newSelection(destinationId: string): NotificationSelection {
   return { destinationId, generation: crypto.randomUUID() };
 }
 
-function parseConfiguration(value: unknown, existingKind: Configuration["kind"] = "http", current?: MonitorConfiguration): Configuration | null {
-  if (!value || typeof value !== "object") return null;
-  const { pageName, name, url, kind = existingKind, hostname, port } = value as Record<string, unknown>;
-  if (
-    typeof pageName !== "string" || !pageName.trim() || pageName.length > 120 ||
-    typeof name !== "string" || !name.trim() || name.length > 120
-  ) return null;
+function parseConfiguration(fields: Record<string, unknown>, current?: MonitorConfiguration, defaultKind: MonitorConfiguration["kind"] = "http"): MonitorConfiguration | null {
+  const { url, kind = defaultKind, hostname, port } = fields;
+  const name = configurationName(fields.name);
+  if (!name) return null;
   try {
     let target: Target;
     if (kind === "tcp") {
@@ -339,15 +330,14 @@ function parseConfiguration(value: unknown, existingKind: Configuration["kind"] 
       target = { kind };
     } else return null;
     const timing: Partial<Timing> = {};
-    for (const key of Object.keys(timingDefaults) as (keyof Timing)[]) {
-      if (!(key in value)) continue;
-      const input = (value as Record<string, unknown>)[key];
+    for (const key of timingFields) {
+      if (!(key in fields)) continue;
+      const input = fields[key];
       const [min, max] = timingBounds[key];
       if (typeof input !== "number" || !Number.isInteger(input) || input < min || input > max)
         return null;
       timing[key] = input;
     }
-    const fields = value as Record<string, unknown>;
     const schedule: Schedule = {};
     if (fields.scheduleMode !== undefined) {
       if (!["interval", "calendar"].includes(fields.scheduleMode as string)) return null;
@@ -359,18 +349,18 @@ function parseConfiguration(value: unknown, existingKind: Configuration["kind"] 
           (kind !== "heartbeat" || (timing.graceSeconds ?? timingDefaults.graceSeconds) === current.graceSeconds)) {
         schedule.cron = current.cron; schedule.timezone = current.timezone;
       } else {
-        const parsed = calendar(fields.cron, fields.timezone === undefined ? "UTC" : fields.timezone);
+        const parsed = calendar(fields.cron, fields.timezone);
         parsed.next(Date.now());
         schedule.cron = parsed.cron; schedule.timezone = parsed.timezone;
       }
     } else if ("cron" in fields || "timezone" in fields) return null;
-    return { pageName: pageName.trim(), name: name.trim(), ...target, ...timing, ...schedule };
+    return { name, ...target, ...timing, ...schedule };
   } catch {
     return null;
   }
 }
 
-function validKindFields(fields: Record<string, unknown>, kind: Configuration["kind"]) {
+function validKindFields(fields: Record<string, unknown>, kind: MonitorConfiguration["kind"]) {
   return (fields.scheduleMode !== "interval" || !("graceSeconds" in fields)) &&
     (kind !== "heartbeat" || fields.scheduleMode !== "calendar" || !("intervalSeconds" in fields || "silenceSeconds" in fields || "recoverySpacingSeconds" in fields)) && (kind === "http" || !("url" in fields)) &&
     (kind === "tcp" || !("hostname" in fields || "port" in fields)) &&
@@ -384,25 +374,22 @@ function parseMonitorPatch(value: unknown, current: MonitorConfiguration): Parti
 function parseMonitorPatch(value: unknown, current?: MonitorConfiguration): Partial<MonitorConfiguration> | null {
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const fields = value as Record<string, unknown>;
-  if (!Object.keys(fields).length || Object.keys(fields).some(key => !["name", "kind", "url", "hostname", "port", "published", "scheduleMode", "cron", "timezone", "destinationIds", "destinationChanges", ...Object.keys(timingDefaults)].includes(key))) return null;
+  const keys = Object.keys(fields);
+  if (!keys.length || keys.some(key => !patchFields.has(key))) return null;
   if ((!current && (!("name" in fields) || "destinationChanges" in fields)) || ("published" in fields && typeof fields.published !== "boolean")) return null;
-  const merged: Record<string, unknown> = { pageName: "Irisbeat", name: "Monitor", ...current, ...fields };
+  const merged: Record<string, unknown> = { name: "Monitor", ...current, ...fields };
   if (fields.scheduleMode === "interval") {
     if ("cron" in fields || "timezone" in fields) return null;
     delete merged.cron; delete merged.timezone;
   }
-  const configuration = parseConfiguration(merged, "http", current);
+  const configuration = parseConfiguration(merged, current);
   if (!configuration || (current && configuration.kind !== current.kind) || !validKindFields({ ...fields, scheduleMode: merged.scheduleMode ?? "interval" }, configuration.kind)) return null;
-  if (!current) {
-    const { pageName: _pageName, ...settings } = configuration;
-    return { ...settings, published: fields.published as boolean | undefined };
-  }
+  if (!current) return { ...configuration, published: fields.published as boolean | undefined };
   const patch: Record<string, unknown> = {};
-  for (const key of ["name", "published", ...Object.keys(timingDefaults)]) {
-    if (key in fields) patch[key] = key === "published" ? fields[key] : configuration[key as keyof Configuration];
+  for (const key of ["name", "published", ...timingFields]) {
+    if (key in fields) patch[key] = key === "published" ? fields[key] : configuration[key as keyof MonitorConfiguration];
   }
-  if (fields.scheduleMode === "interval") Object.assign(patch, { scheduleMode: "interval" });
-  else for (const key of ["scheduleMode", "cron", "timezone"] as const) {
+  for (const key of ["scheduleMode", "cron", "timezone"] as const) {
     if (key in fields || (fields.scheduleMode === "calendar" && key === "timezone")) patch[key] = configuration[key];
   }
   if (["kind", "url", "hostname", "port"].some(key => key in fields)) {

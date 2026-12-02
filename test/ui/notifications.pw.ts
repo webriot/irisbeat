@@ -90,18 +90,21 @@ test('subscribes before resync, coalesces notices and reconnects', async ({ page
   await expect(page.getByText('Polling', { exact: true })).toBeHidden();
 });
 
-test('real public notifications preserve row identity, history selection and focus', async ({ page, request }) => {
-  const headers = { Authorization: 'Bearer ui-test-secret' };
-  const saved = await (await request.post('/api/operator/monitors', { headers, data: { name: 'Socket producer', kind: 'heartbeat' } })).json();
+test('real public notifications preserve row identity, history selection and focus', async ({ page, baseURL }) => {
+  const origin = baseURL!.replace('127.0.0.1', 'localhost');
+  const request = page.request;
+  await page.context().addCookies([{ name: 'ui-fixture', value: 'public-notifications', url: origin }]);
+  const headers = { Authorization: 'Bearer ui-editor' };
+  const saved = await (await request.post(origin + '/api/operator/monitors', { headers, data: { name: 'Socket producer', kind: 'heartbeat' } })).json();
   const monitor = saved.monitors.at(-1);
-  const path = '/api/operator/monitors/' + monitor.id;
+  const path = origin + '/api/operator/monitors/' + monitor.id;
   const partialRequests: URL[] = [];
   page.on('request', request => {
     const url = new URL(request.url());
     if (url.pathname.startsWith('/api/status/partials')) partialRequests.push(url);
   });
   try {
-    await page.goto('/');
+    await page.goto(origin);
     await expect(page.getByText('Polling', { exact: true })).toBeHidden();
     const strip = page.locator('.history[data-monitor="' + monitor.id + '"]');
     const day = strip.locator('li').nth(88);
