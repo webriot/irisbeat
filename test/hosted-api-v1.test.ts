@@ -3,6 +3,7 @@ import { createHostedWorker, type Status } from '../src/index';
 import { env } from 'cloudflare:workers';
 import { reset } from 'cloudflare:test';
 import { afterEach, expect, it } from 'vitest';
+import { destinationResponseSchema, statusResponseSchema } from '../src/api-v1';
 
 const tenantA = 'a.example';
 const tenantB = 'b.example';
@@ -53,7 +54,9 @@ it('administers tenant API keys with the tenant installation secret', async () =
   expect(await (await request(tenantB, keys, secretB)).json()).toEqual({ keys: [] });
   expect((await request(tenantB, keys, secretA)).status).toBe(401);
   expect((await request(tenantA, keys, write.secret)).status).toBe(401);
-  expect((await request(tenantA, status, read.secret)).status).toBe(200);
+  const statusResponse = await request(tenantA, status, read.secret);
+  expect(statusResponse.status).toBe(200);
+  expect(statusResponseSchema.parse(await statusResponse.json()).monitors).toEqual([]);
   expect((await request(tenantB, status, read.secret)).status).toBe(401);
   expect((await request(tenantB, keys + '/' + read.key.id, secretB, 'DELETE')).status).toBe(404);
   expect((await request(tenantA, keys + '/' + read.key.id, secretA, 'DELETE')).status).toBe(204);
@@ -111,7 +114,7 @@ it('allows a tenant Write key to reconcile destinations and retry creates', asyn
   const key = 'destination-create';
   const response = await request(tenantA, destinations, write, 'POST', body, key);
   expect(response.status).toBe(201);
-  const created = await response.json<{ id: string }>();
+  const created = destinationResponseSchema.parse(await response.json());
   expect(created).toMatchObject({ ...body, channel: 'webhook' });
   const path = destinations + '/' + created.id;
 

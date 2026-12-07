@@ -7,7 +7,9 @@
   "scripts": {
     "dev": "wrangler dev --test-scheduled",
     "types": "wrangler types",
-    "check": "npm run types && tsc --noEmit",
+    "check": "npm run types && tsc --noEmit && tsc -p src/browser && node scripts/browser.mjs --check",
+    "build:browser": "node scripts/browser.mjs",
+    "build:spec": "node scripts/openapi.cjs",
     "test": "vitest run",
     "build": "wrangler deploy --dry-run",
     "build:delivery": "wrangler deploy --dry-run --config wrangler.delivery.jsonc",
@@ -24,9 +26,12 @@
     "test:ui": "tsc -p test/ui && playwright test"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.14.1",
     "@cloudflare/vitest-plugin": "^1.8.2",
     "@msw/cloudflare": "^0.2.0",
     "@playwright/test": "^1.65.1",
+    "esbuild": "^0.28.2",
+    "fast-check": "^4.11.0",
     "msw": "^3.0.5",
     "typescript": "^7.0.2",
     "vitest": "^5.1.0",
@@ -66,6 +71,10 @@
     }
   },
   "dependencies": {
-    "hono": "^4.13.19"
+    "drizzle-orm": "^0.45.4",
+    "hono": "^4.13.19",
+    "hono-openapi": "^1.6.0",
+    "zod": "^4.6.7",
+    "zod-to-json-schema": "^3.25.2"
   }
 }

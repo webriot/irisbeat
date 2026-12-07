@@ -16,7 +16,7 @@ These checks run locally without a Cloudflare account.
 
 | Command | Coverage |
 | --- | --- |
-| `npm run check` | Regenerates Wrangler binding and runtime types, then checks TypeScript. |
+| `npm run check` | Regenerates Wrangler types, checks Worker and browser TypeScript, and checks that the bundled recipient script is current. |
 | `npm test` | Exercises Worker requests and scheduled handlers with SQLite-backed Durable Objects in local workerd. The tests control time and substitute external services. |
 | `npx playwright install chromium`, then `npm run test:ui` | Checks rendered workflows, keyboard access, mobile layouts, themes, and draft preservation. |
 | `npm run build` and `npm run build:delivery` | Bundles both Workers using Wrangler's dry-run mode. |
@@ -27,7 +27,13 @@ These checks run locally without a Cloudflare account.
 Run a single suite with `npm test -- test/heartbeat.test.ts` or
 `npm run test:ui -- test/ui/operator.pw.ts`. Older bundle tests use committed
 fixtures from Git history. Use `node test/calendar-cost.cjs` for a manual
-Calendar validation benchmark.
+Calendar validation benchmark. Pass `--temporal` to check native time-zone
+handling against the legacy path in local workerd.
+
+Run `npm run build:spec` after changing a v1 route or schema. PR CI regenerates
+the document and checks it with oasdiff. Run `npm run build:browser` after
+changing the recipient script. Commit the generated asset so the packed engine
+can serve it without a browser build step.
 
 See [release verification](install.md#prepare-and-verify-a-release-no-publication) for the full release check and predecessor commands.
 

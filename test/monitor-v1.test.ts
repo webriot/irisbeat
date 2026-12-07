@@ -4,6 +4,7 @@ import { env } from 'cloudflare:workers';
 import { createScheduledController, reset } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
 import { captureNotifications } from './notification-queue';
+import { monitorResponseSchema } from '../src/api-v1';
 
 const monitors = '/api/v1/monitors';
 const operatorMonitors = '/api/operator/monitors';
@@ -37,7 +38,8 @@ it('creates and imports a private HTTP Monitor using only its saved configuratio
     name: '  Service  ', url: 'https://EXAMPLE.org/health#fragment', published: false,
   });
   expect(response.status).toBe(201);
-  const { id } = await response.clone().json() as { id: string };
+  const saved = monitorResponseSchema.parse(await response.clone().json());
+  const { id } = saved;
   const configuration = {
     id, name: 'Service', kind: 'http', url: 'https://example.org/health', published: false,
     scheduleMode: 'interval', intervalSeconds: 60, timeoutSeconds: 10, failureThreshold: 2,

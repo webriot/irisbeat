@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { calendar, nextOccurrence, type Schedule } from "./calendar";
 import { selectableDestination, type NotificationDestination, type NotificationSelection } from "./notification-jobs";
+import { z } from "zod";
 
 export const destinationPendingConfirmation = "destination_pending_confirmation";
 
@@ -22,6 +23,29 @@ export const timingBounds = {
   recoverySpacingSeconds: [60, 86_400],
   graceSeconds: [1, 86_400],
 } as const;
+const timingInput = Object.fromEntries(Object.entries(timingBounds).map(([key, [min, max]]) =>
+  [key, z.int().min(min).max(max).optional()],
+)) as Record<keyof typeof timingBounds, z.ZodOptional<z.ZodInt>>;
+const monitorName = z.string().max(120).refine(name => !!name.trim());
+const destinationIdsInput = z.array(z.string()).refine(ids => new Set(ids).size === ids.length).meta({ uniqueItems: true });
+const monitorInput = z.strictObject({
+  ...timingInput,
+  name: monitorName.optional(),
+  kind: z.enum(["http", "tcp", "heartbeat"]).optional(),
+  url: z.string().max(2048).optional(),
+  hostname: z.string().min(1).max(253).optional(),
+  port: z.int().min(1).max(65535).optional(),
+  published: z.boolean().optional(),
+  scheduleMode: z.enum(["interval", "calendar"]).optional(),
+  cron: z.string().max(256).optional(),
+  timezone: z.string().max(100).optional(),
+  destinationIds: destinationIdsInput.optional(),
+});
+export const monitorPatchInput = monitorInput.refine(fields => Object.keys(fields).length > 0).meta({ minProperties: 1 });
+export const monitorCreateInput = monitorInput.required({ name: true });
+const operatorMonitorPatchInput = monitorInput.extend({ destinationChanges: z.unknown().optional() })
+  .refine(fields => Object.keys(fields).length > 0);
+
 export function minimumCheckIntervalSeconds(value: string | number | undefined) {
   const [min, max] = timingBounds.intervalSeconds;
   if (value === undefined) return min;
@@ -36,7 +60,6 @@ export function configurationName(value: unknown) {
 
 type Timing = typeof timingDefaults;
 const timingFields = Object.keys(timingDefaults) as (keyof Timing)[];
-const patchFields = new Set(["name", "kind", "url", "hostname", "port", "published", "scheduleMode", "cron", "timezone", "destinationIds", "destinationChanges", ...timingFields]);
 type Target =
   | { kind: "http"; url: string; hostname?: never; port?: never }
   | { kind: "tcp"; hostname: string; port: number; url?: never }
@@ -184,11 +207,13 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
   }
 
   async prepareCreate(value: unknown): Promise<PreparedMonitorCreate | undefined> {
-    const configuration = parseMonitorPatch(value);
+    const input = monitorCreateInput.safeParse(value);
+    if (!input.success) return undefined;
+    const fields = input.data;
+    const configuration = parseMonitorPatch(fields);
     if (!configuration || !this.validInterval(configuration)) return undefined;
-    const fields = value as Record<string, unknown>;
-    const destinationIds = "destinationIds" in fields ? parseDestinationIds(fields.destinationIds) : undefined;
-    if (destinationIds === null) return undefined;
+    const destinationIds = fields.destinationIds;
+    if ("destinationIds" in fields && destinationIds === undefined) return undefined;
     if (this.scheduleProof(configuration, configuration) && !await this.acceptsProof(configuration)) return undefined;
     return { configuration, destinationIds };
   }
@@ -213,23 +238,26 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
   async edit(id: string, value: unknown) {
     // Validation yields: re-read and reparse before committing, retaining this request’s proofs.
     const proofs = new Set<string>();
+    const input = operatorMonitorPatchInput.safeParse(value);
     for (;;) {
       const state = this.runtime.read();
       const monitor = state.monitors.find(monitor => monitor.id === id);
       if (!monitor) return null;
-      const patch = parseMonitorPatch(value, monitor);
+      if (!input.success) return undefined;
+      const fields = input.data;
+      const patch = parseMonitorPatch(fields, monitor);
       if (!patch || !this.validInterval(patch, monitor)) return undefined;
       const configuration = { ...monitor, ...patch };
-      const proof = this.scheduleProof(configuration, value as object, monitor);
+      const proof = this.scheduleProof(configuration, fields, monitor);
       if (proof && !proofs.has(proof)) {
         if (!await this.acceptsProof(configuration)) return undefined;
         proofs.add(proof);
         continue;
       }
       const previous = { ...monitor };
-      if (value && typeof value === "object" && "destinationChanges" in value) {
-        const changes = value.destinationChanges;
-        if ("destinationIds" in value || !changes || typeof changes !== "object" || Array.isArray(changes)) return undefined;
+      if ("destinationChanges" in fields) {
+        const changes = fields.destinationChanges;
+        if ("destinationIds" in fields || !changes || typeof changes !== "object" || Array.isArray(changes)) return undefined;
         const entries = Object.entries(changes);
         if (entries.some(([id, selected]) => typeof selected !== "boolean" ||
             (selected && !state.destinations?.some(destination => destination.id === id && selectableDestination(destination))))) return undefined;
@@ -240,8 +268,8 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
         }
         monitor.notificationSelections = [...selections.values()];
       }
-      if (value && typeof value === "object" && "destinationIds" in value) {
-        const destinationIds = parseDestinationIds(value.destinationIds);
+      if ("destinationIds" in fields) {
+        const destinationIds = fields.destinationIds;
         if (!destinationIds) return undefined;
         const selections = replacementSelections(destinationIds, state.destinations, monitor.notificationSelections);
         if (!Array.isArray(selections)) return selections;
@@ -276,12 +304,6 @@ export class MonitorConfigurations<State extends { pageName: string; monitors: M
       monitor.nextDue += (patch.intervalSeconds - monitor.intervalSeconds) * 1000;
     Object.assign(monitor, patch);
   }
-}
-
-function parseDestinationIds(value: unknown) {
-  if (!Array.isArray(value)) return null;
-  const ids = [...value];
-  return ids.every(id => typeof id === "string") && new Set(ids).size === ids.length ? ids : null;
 }
 
 function replacementSelections(ids: string[], destinations: NotificationDestination[] = [], existing: NotificationSelection[] = []) {
@@ -369,14 +391,10 @@ function validKindFields(fields: Record<string, unknown>, kind: MonitorConfigura
       : !("silenceSeconds" in fields || "recoverySpacingSeconds" in fields || "graceSeconds" in fields));
 }
 
-function parseMonitorPatch(value: unknown): MonitorConfiguration | null;
-function parseMonitorPatch(value: unknown, current: MonitorConfiguration): Partial<MonitorConfiguration> | null;
-function parseMonitorPatch(value: unknown, current?: MonitorConfiguration): Partial<MonitorConfiguration> | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const fields = value as Record<string, unknown>;
-  const keys = Object.keys(fields);
-  if (!keys.length || keys.some(key => !patchFields.has(key))) return null;
-  if ((!current && (!("name" in fields) || "destinationChanges" in fields)) || ("published" in fields && typeof fields.published !== "boolean")) return null;
+type MonitorPatchFields = z.infer<typeof operatorMonitorPatchInput>;
+function parseMonitorPatch(fields: MonitorPatchFields): MonitorConfiguration | null;
+function parseMonitorPatch(fields: MonitorPatchFields, current: MonitorConfiguration): Partial<MonitorConfiguration> | null;
+function parseMonitorPatch(fields: MonitorPatchFields, current?: MonitorConfiguration): Partial<MonitorConfiguration> | null {
   const merged: Record<string, unknown> = { name: "Monitor", ...current, ...fields };
   if (fields.scheduleMode === "interval") {
     if ("cron" in fields || "timezone" in fields) return null;

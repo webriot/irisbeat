@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import worker, { createHostedWorker, type Status } from '../src/index';
 import { env } from 'cloudflare:workers';
-import { createScheduledController, evictDurableObject, reset } from 'cloudflare:test';
+import { createScheduledController, evictDurableObject, reset, runInDurableObject } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
+import { statusResponseSchema } from '../src/api-v1';
 
 const installation = 'test-installation-secret';
 const keyPath = '/api/operator/api-keys';
@@ -27,6 +28,22 @@ async function issue(body: { name: string; role: 'read' | 'write'; expiresAt?: n
 }
 
 afterEach(async () => { vi.restoreAllMocks(); await reset(); });
+
+it('reads and revokes a key written with the existing SQLite layout', async () => {
+  const context = env.MONITORING.getByName('personal');
+  const secret = 'irb_' + 'ab'.repeat(32);
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('Bearer ' + secret));
+  const key = { id: 'existing-key', name: 'Automation', role: 'read', createdAt: now, expiresAt: null };
+  await runInDurableObject(context, (_instance, { storage }) => {
+    storage.sql.exec('INSERT INTO api_keys (id, name, role, createdAt, expiresAt, digest) VALUES (?, ?, ?, ?, ?, ?)',
+      key.id, key.name, key.role, key.createdAt, key.expiresAt, digest);
+  });
+  await evictDurableObject(context);
+  expect(await (await request(keyPath, installation)).json()).toEqual({ keys: [key] });
+  expect((await request(statusPath, secret)).status).toBe(200);
+  expect((await request(keyPath + '/' + key.id, installation, 'DELETE')).status).toBe(204);
+  expect((await request(statusPath, secret)).status).toBe(401);
+});
 
 it('issues named keys once, allows overlap, expires on time and revokes across eviction', async () => {
   const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -90,7 +107,7 @@ it('returns public fields and availability for active private Monitors without e
   const response = await request(statusPath, secret);
   expect(response.status).toBe(200);
   expect(response.headers.get('Cache-Control')).toBe('no-store');
-  const data = await response.json<Status>();
+  const data = statusResponseSchema.parse(await response.json());
   expect(Object.keys(data).sort()).toEqual(Object.keys(anonymous).sort());
   expect(data.monitors.map(monitor => monitor.id)).toEqual([publishedId, privateId]);
   expect(data.monitors[0]).toEqual(anonymous.monitors[0]);

@@ -3,6 +3,41 @@ export type Schedule = { scheduleMode?: 'interval' | 'calendar'; cron?: string; 
 const DAY = 86_400_000;
 const bounds = [[0, 59], [0, 23], [1, 31], [1, 12], [0, 7]] as const;
 
+type ZonedInstant = {
+  epochMilliseconds: number;
+  offsetNanoseconds: number;
+  getTimeZoneTransition(direction: "next"): ZonedInstant | null;
+};
+type TemporalRuntime = {
+  Instant: { fromEpochMilliseconds(at: number): { toZonedDateTimeISO(zone: string): ZonedInstant } };
+  ZonedDateTime?: { prototype: ZonedInstant };
+};
+
+function temporalOffsets(zone: string) {
+  // Hosted consumers and local harnesses may predate the Workers Temporal flag.
+  const temporal = (globalThis as { Temporal?: TemporalRuntime }).Temporal;
+  if (typeof temporal?.ZonedDateTime?.prototype.getTimeZoneTransition !== "function") return;
+  const inZone = (at: number) => temporal.Instant.fromEpochMilliseconds(at).toZonedDateTimeISO(zone);
+  let from = Infinity;
+  let until = Infinity;
+  let offset = 0;
+  return {
+    offsetAt(at: number) {
+      if (at < from || at >= until) {
+        const current = inZone(at);
+        from = at;
+        until = current.getTimeZoneTransition("next")?.epochMilliseconds ?? Infinity;
+        offset = current.offsetNanoseconds / 1_000_000;
+      }
+      return offset;
+    },
+    nextTransition(at: number) {
+      const next = inZone(at).getTimeZoneTransition("next");
+      return next && Math.ceil(next.epochMilliseconds / 60_000) * 60_000;
+    },
+  };
+}
+
 function field(source: string, min: number, max: number) {
   const values = new Set<number>();
   for (const part of source.split(',')) {
@@ -77,17 +112,20 @@ export function calendar(cron: unknown, timezone: unknown = 'UTC') {
   function* gapSteps(seconds: number, after: number, inclusiveMinimum = false): Generator<void, boolean> {
     // Future cron instants are minute-aligned.
     if (seconds < 60 || (inclusiveMinimum && seconds === 60)) return true;
+    const zone = formatter.resolvedOptions().timeZone;
+    const native = temporalOffsets(zone);
+    const offsetForGap = native?.offsetAt ?? zoneOffset;
     const limit = seconds * 1000;
     const tooClose = (gap: number) => inclusiveMinimum ? gap < limit : gap <= limit;
     const minutes = fields[1].flatMap(hour => fields[0].map(minute => hour * 60 + minute));
     const insideGap = Math.min(...minutes.slice(1).map((minute, i) => (minute - minutes[i]) * 60_000));
     const start = Math.floor(local(after) / DAY) * DAY;
-    const fixedUTC = formatter.resolvedOptions().timeZone === 'UTC';
+    const fixedUTC = zone === 'UTC';
     const offsets = new Map<number, number>();
     const offsetAt = (day: number) => {
       if (!offsets.has(day)) {
         const sample = day + DAY / 2;
-        offsets.set(day, zoneOffset(sample));
+        offsets.set(day, offsetForGap(sample));
       }
       return offsets.get(day)!;
     };
@@ -106,11 +144,16 @@ export function calendar(cron: unknown, timezone: unknown = 'UTC') {
     const transitionAt = (day: number) => {
       if (!transitions.has(day)) {
         let lo = day + DAY / 2, hi = lo + DAY;
+        const exact = native?.nextTransition(lo);
+        if (exact && exact <= hi) {
+          transitions.set(day, exact);
+          return exact;
+        }
         const offset = offsetAt(day);
         // Find the exact changed minute between adjacent daily offset observations.
         while (hi - lo > 60_000) {
           const mid = lo + Math.floor((hi - lo) / 120_000) * 60_000;
-          if (zoneOffset(mid) === offset) lo = mid; else hi = mid;
+          if (offsetForGap(mid) === offset) lo = mid; else hi = mid;
         }
         transitions.set(day, hi);
       }

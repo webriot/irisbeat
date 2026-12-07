@@ -4,6 +4,7 @@ import { reset } from "cloudflare:test";
 import { afterEach, expect, it } from "vitest";
 import worker, { createHostedWorker, type EngineEnv, type NotificationDestination, type Status } from "../src/index";
 import { captureNotifications } from "./notification-queue";
+import { destinationResponseSchema, destinationsResponseSchema } from "../src/api-v1";
 
 const installation = "test-installation-secret";
 const destinations = "/api/v1/destinations";
@@ -22,7 +23,7 @@ async function resource(response: Promise<Response>, expected = 200) {
   const result = await response;
   expect(result.status).toBe(expected);
   expect(result.headers.get("Cache-Control")).toBe("no-store");
-  return result.json<NotificationDestination>();
+  return destinationResponseSchema.parse(await result.json());
 }
 
 afterEach(async () => { await reset(); });
@@ -32,7 +33,7 @@ it("lists saved destinations once each independently of Monitor assignments", as
     const response = await request(destinations);
     expect(response.status).toBe(200);
     expect(response.headers.get("Cache-Control")).toBe("no-store");
-    const listed = await response.json<{ destinations: NotificationDestination[] }>();
+    const listed = destinationsResponseSchema.parse(await response.json());
     expect(listed).toEqual({ destinations: saved.length === 0 ? [] : expect.arrayContaining(saved) });
     expect(listed.destinations).toHaveLength(saved.length);
   }
@@ -92,6 +93,17 @@ it("creates a webhook and returns its exact saved resource", async () => {
     id: expect.any(String), name: "Ops", channel: "webhook",
     url: "https://discord.com/api/v10/webhooks/123/token/slack?wait=true",
   });
+});
+
+it("rejects whitespace in webhook URLs before URL normalization", async () => {
+  for (const path of [destinations, operatorDestinations]) {
+    for (const url of [" https://hooks.example/alerts", "https://hooks.example/\nalerts"]) {
+      const response = await request(path, "POST", { url });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toEqual({ error: "Enter an HTTPS webhook URL" });
+    }
+  }
+  expect(await (await request(destinations)).json()).toEqual({ destinations: [] });
 });
 
 it("round-trips a normalized Discord URL at the input limit without replacing the destination", async () => {

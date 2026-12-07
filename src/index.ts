@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { withTimeout } from "./with-timeout";
 import { CreateReceipts, monitorCollection, versionedDestinationsPath, type CreateEndpoint, type CreateResult, type IdempotencyRequest, type SavedCreateResult } from "./create-receipts";
-import { operatorPage, operatorScript, recipientAction, recipientPage, recipientScript, renderViewPartial, renderViewSnapshot, statusJson, styleSheet, themeScript, type StatusProjection } from "./ui";
+import { operatorPage, operatorScript, recipientAction, recipientPage, renderViewPartial, renderViewSnapshot, statusJson, styleSheet, themeScript, type StatusProjection } from "./ui";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { and, desc, eq, gt, isNull, or, placeholder } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/durable-sqlite";
+import { apiKeyInput, apiKeyMetadata, apiKeys } from "./api-keys";
+import { openAPIRouteHandler } from "hono-openapi";
+import { apiDocumentation, apiOperation, apiSpecPath, destinationCreateInput, destinationNameInput, destinationPatchInput, destinationResponseSchema, destinationsResponseSchema, monitorResponseSchema, statusResponseSchema } from "./api-v1";
+import { recipientScript } from "./browser/recipient.generated";
 import { calendar, nextOccurrence } from "./calendar";
-import { configurationName, destinationPendingConfirmation, minimumCheckIntervalSeconds, MonitorConfigurations, monitorResource, monitorSettings, timingDefaults, type Monitor } from "./monitor-configuration";
+import { configurationName, destinationPendingConfirmation, minimumCheckIntervalSeconds, MonitorConfigurations, monitorCreateInput, monitorPatchInput, monitorResource, monitorSettings, timingDefaults, type Monitor } from "./monitor-configuration";
 import { connect } from "cloudflare:sockets";
 import { parseEmailAddress, parseWebhook, type AlertDestination, type ConfirmationIdentity, type ConfirmationJob, type NewNotificationDestination, type NotificationDestination, type NotificationEligibility, type NotificationJob, type NotificationQueueJob } from "./notification-jobs";
 import type { NotificationDeliveryIdentity, SubmissionReport } from "./notification-outcomes";
@@ -94,8 +100,7 @@ function destinationResource(destination: NotificationDestination): Notification
     : { id, name, channel, address: destination.address, confirmed: destination.confirmed };
 }
 
-type ApiKeyRole = "read" | "write";
-type ApiKey = { id: string; name: string; role: ApiKeyRole; createdAt: number; expiresAt: number | null };
+type ApiKeyRole = (typeof apiKeys.$inferSelect)["role"];
 const apiKeyPrefix = "irb_";
 
 function canonicalBearer(authorization: string | undefined) {
@@ -174,6 +179,10 @@ function createResponse(result: CreateResult | "idempotency-conflict") {
 }
 
 export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableObject<E> {
+  private readonly db = drizzle(this.ctx.storage);
+  private readonly lookupApiKey = this.db.select({ role: apiKeys.role }).from(apiKeys).where(
+    and(eq(apiKeys.digest, placeholder("digest")), or(isNull(apiKeys.expiresAt), gt(apiKeys.expiresAt, placeholder("now")))),
+  ).prepare();
   private readonly renderInterval = statusRenderInterval(this.env.STATUS_RENDER_INTERVAL_SECONDS);
   private publishedStatus?: PublishedStatus;
   private publicationRetryAt = 0;
@@ -233,40 +242,29 @@ export class MonitoringContext<E extends EngineEnv = EngineEnv> extends DurableO
   }
 
   listApiKeys() {
-    return this.ctx.storage.sql.exec<ApiKey>(
-      "SELECT id, name, role, createdAt, expiresAt FROM api_keys ORDER BY createdAt DESC, id",
-    ).toArray();
+    return this.db.select(apiKeyMetadata).from(apiKeys).orderBy(desc(apiKeys.createdAt), apiKeys.id).all();
   }
 
   async issueApiKey(value: unknown) {
-    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-    const input = value as Record<string, unknown>;
-    const name = typeof input.name === "string" ? input.name.trim() : "";
-    const { role, expiresAt } = input;
-    if (!name || name.length > 120 || (role !== "read" && role !== "write")) return null;
+    const input = apiKeyInput.safeParse(value);
+    if (!input.success) return null;
+    const { name, role, expiresAt } = input.data;
     const secret = apiKeyPrefix + Array.from(crypto.getRandomValues(new Uint8Array(32)), byte =>
       byte.toString(16).padStart(2, "0")).join("");
     const digest = await credentialDigest(`Bearer ${secret}`);
     const createdAt = Date.now();
-    if (expiresAt !== undefined && (typeof expiresAt !== "number" || !Number.isSafeInteger(expiresAt) || expiresAt <= createdAt))
-      return null;
-    const key: ApiKey = { id: crypto.randomUUID(), name, role, createdAt, expiresAt: expiresAt ?? null };
-    this.ctx.storage.sql.exec(
-      "INSERT INTO api_keys (id, name, role, createdAt, expiresAt, digest) VALUES (?, ?, ?, ?, ?, ?)",
-      key.id, key.name, key.role, key.createdAt, key.expiresAt, digest,
-    );
+    if (expiresAt !== undefined && expiresAt <= createdAt) return null;
+    const key = { id: crypto.randomUUID(), name, role, createdAt, expiresAt: expiresAt ?? null };
+    this.db.insert(apiKeys).values({ ...key, digest }).run();
     return { key, secret };
   }
 
   revokeApiKey(id: string) {
-    return this.ctx.storage.sql.exec("DELETE FROM api_keys WHERE id = ?", id).rowsWritten > 0;
+    return this.db.delete(apiKeys).where(eq(apiKeys.id, id)).returning({ id: apiKeys.id }).get() !== undefined;
   }
 
   apiKeyRole(digest: ArrayBuffer) {
-    const [key] = this.ctx.storage.sql.exec<{ role: ApiKeyRole }>(
-      "SELECT role FROM api_keys WHERE digest = ? AND (expiresAt IS NULL OR expiresAt > ?)", digest, Date.now(),
-    ).toArray();
-    return key?.role;
+    return this.lookupApiKey.get({ digest, now: Date.now() })?.role;
   }
 
   issueSubscriptionTicket(contextId: string, origin: string, permission: "reader" | "editor") {
@@ -2065,8 +2063,13 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   };
   const versionedStatusPath = "/api/v1/status";
   app.use(versionedStatusPath, versionedAuthorization("read"));
-  app.all(versionedStatusPath, async c => c.req.method === "GET"
+  app.get(versionedStatusPath, apiOperation("Read Monitor status", { success: statusResponseSchema }), async (c: RequestContext) => c.req.method === "GET"
     ? c.json(await c.get("context").versionedStatus()) : methodNotAllowed("GET"));
+  app.all(versionedStatusPath, () => methodNotAllowed("GET"));
+  app.get(apiSpecPath, getOnly, openAPIRouteHandler(app, {
+    documentation: apiDocumentation,
+    exclude: /^(?!\/api\/v1\/)/,
+  }));
   const asset = (render: StatusRender): MiddlewareHandler<HttpEnv<E>> => async c => {
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(render.body));
     const version = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -2235,18 +2238,20 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     code: destinationPendingConfirmation,
   }, { status: 400 });
   const missingMonitor = () => jsonError(404, "Monitor not found");
-  app.get(monitorResourcePath, async c => {
+  app.get(monitorResourcePath, apiOperation("Read a Monitor", { write: true, id: true, success: monitorResponseSchema }), async (c: RequestContext) => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const monitor = await c.get("context").readMonitorResource(monitorId(c));
     return monitor ? Response.json(monitor) : missingMonitor();
   });
-  app.post(monitorCollection, readBody, async (c: RequestContext) => {
+  app.post(monitorCollection, apiOperation("Create a Monitor", {
+    write: true, status: 201, body: monitorCreateInput, success: monitorResponseSchema, errors: [409],
+  }), readBody, async (c: RequestContext) => {
     const monitor = await c.get("context").createMonitorResource(c.get("value"), c.get("idempotency"), c.get("resolved")?.monitorLimit);
     if (monitor === null) return jsonError(409, "Monitor allowance reached");
     if (monitor === destinationPendingConfirmation) return pendingAssignment();
     return monitor ? createResponse(monitor) : invalidMonitor();
   });
-  app.patch(monitorResourcePath, readBody, async (c: RequestContext) => {
+  app.patch(monitorResourcePath, apiOperation("Update a Monitor", { write: true, id: true, body: monitorPatchInput, success: monitorResponseSchema }), readBody, async (c: RequestContext) => {
     const value = c.get("value");
     if (value && typeof value === "object" && "destinationChanges" in value) return invalidMonitor();
     const monitor = await c.get("context").editMonitorResource(monitorId(c), value);
@@ -2254,7 +2259,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     if (monitor === undefined) return invalidMonitor();
     return monitor ? Response.json(monitor) : missingMonitor();
   });
-  app.delete(monitorResourcePath, async c => {
+  app.delete(monitorResourcePath, apiOperation("Delete a Monitor", { write: true, id: true, status: 204 }), async (c: RequestContext) => {
     const removed = await c.get("context").remove(monitorId(c));
     return removed ? new Response(null, { status: 204 }) : missingMonitor();
   });
@@ -2300,8 +2305,8 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   }
   async function parseDestinationUpdate(value: unknown, creating: boolean, readSaved?: () => Promise<NotificationDestination | null>): Promise<DestinationUpdate | Response> {
     const fields = value && typeof value === "object" ? value as Record<string, unknown> : {};
-    const name = typeof fields.name === "string" ? fields.name.trim() : undefined;
-    if (fields.name !== undefined && (!name || name.length > 120 || /[\r\n]/.test(name)))
+    const name = fields.name === undefined ? undefined : destinationNameInput.safeParse(fields.name).data?.trim();
+    if (fields.name !== undefined && name === undefined)
       return jsonError(400, "Enter a destination name of up to 120 characters on one line");
     if (!creating && name && fields.channel === undefined && fields.url === undefined && fields.address === undefined)
       return { name };
@@ -2334,9 +2339,11 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     return destinationResponse(c, result, creating ? 201 : 200);
   };
   const versionedDestinationId = (c: RequestContext) => c.req.path.slice(versionedDestinationsPath.length + 1);
-  app.get(versionedDestinationsPath, async c => c.req.method === "GET"
+  app.get(versionedDestinationsPath, apiOperation("List notification destinations", { write: true, success: destinationsResponseSchema }), async (c: RequestContext) => c.req.method === "GET"
     ? c.json({ destinations: await c.get("context").listVersionedDestinations() }) : methodNotAllowed("GET, POST"));
-  app.post(versionedDestinationsPath, readBody, async (c: RequestContext) => {
+  app.post(versionedDestinationsPath, apiOperation("Create a notification destination", {
+    write: true, status: 201, body: destinationCreateInput, success: destinationResponseSchema, errors: [409, 429, 503],
+  }), readBody, async (c: RequestContext) => {
     const prepared = await prepareDestination(c, true);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").createDestinationResource(prepared.destination, prepared.origin, c.get("idempotency"));
@@ -2344,19 +2351,21 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
       ? createResponse(result) : destinationError(result);
   });
   app.all(versionedDestinationsPath, () => methodNotAllowed("GET, POST"));
-  app.get(versionedDestinationPath, async c => {
+  app.get(versionedDestinationPath, apiOperation("Read a notification destination", { write: true, id: true, success: destinationResponseSchema }), async (c: RequestContext) => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const destination = await c.get("context").versionedDestination(versionedDestinationId(c));
     return destination ? c.json(destination) : destinationError(null);
   });
-  app.patch(versionedDestinationPath, readBody, async (c: RequestContext) => {
+  app.patch(versionedDestinationPath, apiOperation("Update a notification destination", {
+    write: true, id: true, body: destinationPatchInput, success: destinationResponseSchema, errors: [409, 429, 503],
+  }), readBody, async (c: RequestContext) => {
     const id = versionedDestinationId(c);
     const prepared = await prepareDestination(c, false, id);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").saveVersionedDestination(id, prepared.destination, prepared.origin);
     return result && typeof result === "object" ? c.json(result) : destinationError(result);
   });
-  app.delete(versionedDestinationPath, async c => {
+  app.delete(versionedDestinationPath, apiOperation("Delete a notification destination", { write: true, id: true, status: 204 }), async (c: RequestContext) => {
     const result = await c.get("context").configureDestination(versionedDestinationId(c), null);
     return result && typeof result === "object" ? new Response(null, { status: 204 }) : destinationError(result);
   });

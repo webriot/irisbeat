@@ -187,19 +187,6 @@ export function recipientPage(action: keyof typeof recipientAction, accepted?: b
   </main></body></html>;
 }
 
-export const recipientScript = `
-const form = document.querySelector('form');
-const token = location.hash.slice(1);
-const button = form.querySelector('button');
-if (/^[a-f0-9-]{36}$/.test(token)) {
-  form.elements.token.value = token;
-  button.disabled = false;
-} else {
-  document.querySelector('h1').textContent = form.dataset.invalid;
-  form.hidden = true;
-}
-`;
-
 function DurationControl({ field, label }: { field: keyof typeof timingDefaults; label: string }) {
   const [min, max] = timingBounds[field];
   return <fieldset class="duration"><label for={field}>{label}</label><div class="duration-value"><input id={field} name={field} type="number" min={min} max={max} step="any" value={timingDefaults[field]} data-duration="" required /><select id={field + "-unit"} aria-label={label + " unit"}><option value="seconds">Seconds</option><option value="minutes">Minutes</option><option value="hours">Hours</option><option value="days">Days</option></select></div></fieldset>;
