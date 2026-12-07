@@ -33,17 +33,17 @@ afterEach(async () => { vi.restoreAllMocks(); await reset(); });
 
 it('matches the Drizzle API key mapping to the SQLite schema', async () => {
   const context = env.MONITORING.getByName('personal');
+  const table = getTableConfig(apiKeys);
   const { columns, uniqueColumns } = await runInDurableObject(context, (_instance, { storage }) => ({
-    columns: storage.sql.exec(`SELECT name, type, "notnull", pk FROM pragma_table_info('api_keys') ORDER BY cid`).toArray(),
+    columns: storage.sql.exec(`SELECT name, type, "notnull", pk FROM pragma_table_info(?) ORDER BY cid`, table.name).toArray(),
     uniqueColumns: storage.sql.exec(`
       SELECT index_column.name
-      FROM pragma_index_list('api_keys') AS idx
+      FROM pragma_index_list(?) AS idx
       JOIN pragma_index_info(idx.name) AS index_column
       WHERE idx."unique" = 1 AND idx.origin != 'pk' AND idx.partial = 0
         AND (SELECT count(*) FROM pragma_index_info(idx.name)) = 1
-    `).toArray(),
+    `, table.name).toArray(),
   }));
-  const table = getTableConfig(apiKeys);
   expect(columns).toEqual(table.columns.map(column => ({
     name: column.name,
     type: column.getSQLType().toUpperCase(),

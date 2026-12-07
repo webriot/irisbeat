@@ -26,13 +26,11 @@ jobs:
       - run: node test/calendar-cost.cjs --temporal
       - run: npm run build
       - run: npm run build:delivery
-      - name: Generate the v1 API spec
-        run: |
-          npm run build:spec -- .tmp/openapi.json
-          diff -u docs/openapi.json .tmp/openapi.json
+      - name: Check the generated v1 API spec
+        run: npm run build:spec -- --check
       - uses: oasdiff/oasdiff-action/validate@533dbf3adf9462a3f4fe58bd61231c977d837342 # v0.2.3
         with:
-          spec: .tmp/openapi.json
+          spec: docs/openapi.json
       - name: Find the v1 API baseline
         id: api-baseline
         env:
@@ -49,7 +47,7 @@ jobs:
         uses: oasdiff/oasdiff-action/breaking@533dbf3adf9462a3f4fe58bd61231c977d837342 # v0.2.3
         with:
           base: .tmp/openapi-base.json
-          revision: .tmp/openapi.json
+          revision: docs/openapi.json
           fail-on: ERR
           review: 'false'
 

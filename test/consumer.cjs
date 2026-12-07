@@ -29,7 +29,7 @@ function availabilityTotals({ history }) {
   rmSync('test/consumer/package-lock.json', { force: true });
   execFileSync('npm', ['install', '--package-lock-only', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: join(project, 'test/consumer'), stdio: 'inherit' });
   execFileSync('npm', ['ci', '--ignore-scripts', '--prefer-offline', '--no-audit', '--no-fund'], { cwd: join(project, 'test/consumer'), stdio: 'inherit' });
-  execFileSync(join(project, 'node_modules/.bin/tsc'), ['--noEmit', '--project', 'test/consumer/tsconfig.json'], { stdio: 'inherit' });
+  execFileSync(join(project, 'node_modules/.bin/tsc'), ['--noEmit', '--resolveJsonModule', 'false', '--project', 'test/consumer/tsconfig.json'], { stdio: 'inherit' });
   const installed = JSON.parse(readFileSync('test/consumer/node_modules/irisbeat/package.json', 'utf8'));
   assert.equal(installed.version, version);
   const lock = JSON.parse(readFileSync('test/consumer/package-lock.json', 'utf8'));
@@ -118,7 +118,8 @@ function availabilityTotals({ history }) {
   try {
     const spec = await request('a.example', '/api/v1/openapi.json');
     assert.equal(spec.status, 200, 'packed Worker serves its v1 spec');
-    assert.deepEqual(await spec.json(), JSON.parse(readFileSync('docs/openapi.json', 'utf8')));
+    assert.equal(spec.headers.get('Content-Type'), 'application/json');
+    assert.equal(await spec.text(), JSON.stringify(JSON.parse(readFileSync('docs/openapi.json', 'utf8'))));
     const recipientScript = await request('a.example', '/notifications/confirm.js');
     assert.equal(recipientScript.status, 200, 'packed Worker serves its compiled browser asset');
     assert.match(recipientScript.headers.get('Content-Type'), /^text\/javascript/);

@@ -22,7 +22,7 @@ try {
   for (const file of [
     'src/worker.ts', 'src/index.ts', 'src/ui.tsx', 'LICENSE', 'package-lock.json', 'wrangler.jsonc',
     'wrangler.delivery.jsonc', 'src/notification-delivery.ts', 'NOTICE', '.dev.vars.example',
-    'docs/README.md', 'docs/install.md', 'docs/openapi.json', 'scripts/release.cjs',
+    'docs/README.md', 'docs/install.md', 'docs/openapi.json', 'src/openapi.generated.ts', 'scripts/release.cjs',
     'scripts/browser.mjs', 'src/browser/recipient.ts', 'src/browser/recipient.generated.ts',
   ]) {
     assert.ok(listing.includes(`irisbeat-${version}/${file}`), 'deployable source includes ' + file);
@@ -37,7 +37,7 @@ try {
     'docs/heartbeat-api.md', 'docs/monitor-api.md', 'docs/tcp-monitoring.md',
     'docs/agents/domain.md', 'docs/agents/issue-tracker.md', 'docs/agents/triage-labels.md',
     'LICENSE', 'NOTICE', 'wrangler.jsonc', 'wrangler.delivery.jsonc',
-    'src/index.ts', 'src/notification-delivery.ts', 'docs/openapi.json', 'src/browser/recipient.generated.ts',
+    'src/index.ts', 'src/notification-delivery.ts', 'docs/openapi.json', 'src/openapi.generated.ts', 'src/browser/recipient.generated.ts',
   ]) {
     assert.ok(engineFiles.has('package/' + file), 'engine includes ' + file);
   }

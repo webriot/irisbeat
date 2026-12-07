@@ -2,11 +2,11 @@
 import { withTimeout } from "./with-timeout";
 import { CreateReceipts, monitorCollection, versionedDestinationsPath, type CreateEndpoint, type CreateResult, type IdempotencyRequest, type SavedCreateResult } from "./create-receipts";
 import { operatorPage, operatorScript, recipientAction, recipientPage, renderViewPartial, renderViewSnapshot, statusJson, styleSheet, themeScript, type StatusProjection } from "./ui";
-import { Hono, type Context, type MiddlewareHandler } from "hono";
+import { Hono, type Context, type Handler, type MiddlewareHandler } from "hono";
 import { and, desc, eq, gt, isNull, or, placeholder } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { apiKeyInput, apiKeyMetadata, apiKeys } from "./api-keys";
-import openapiDocument from "../docs/openapi.json";
+import { openapiJson } from "./openapi.generated";
 import { v1Routes } from "./api-v1-routes";
 import { destinationNameInput } from "./destination-name";
 import { recipientScript } from "./browser/recipient.generated";
@@ -2064,10 +2064,9 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   };
   const [, versionedStatusPath] = v1Routes.readStatus;
   app.use(versionedStatusPath, versionedAuthorization("read"));
-  app.on(...v1Routes.readStatus, async (c: RequestContext) => c.req.method === "GET"
-    ? c.json(await c.get("context").versionedStatus()) : methodNotAllowed("GET"));
-  app.all(versionedStatusPath, () => methodNotAllowed("GET"));
-  app.get("/api/v1/openapi.json", getOnly, c => c.json(openapiDocument));
+  const readStatus = async (c: RequestContext) => c.req.method === "GET"
+    ? c.json(await c.get("context").versionedStatus()) : methodNotAllowed("GET");
+  app.get("/api/v1/openapi.json", getOnly, c => c.body(openapiJson, 200, { "Content-Type": "application/json" }));
   const asset = (render: StatusRender): MiddlewareHandler<HttpEnv<E>> => async c => {
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(render.body));
     const version = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -2236,31 +2235,29 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     code: destinationPendingConfirmation,
   }, { status: 400 });
   const missingMonitor = () => jsonError(404, "Monitor not found");
-  app.on(...v1Routes.readMonitor, async (c: RequestContext) => {
+  const readMonitor = async (c: RequestContext) => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const monitor = await c.get("context").readMonitorResource(monitorId(c));
     return monitor ? Response.json(monitor) : missingMonitor();
-  });
-  app.on(...v1Routes.createMonitor, readBody, async (c: RequestContext) => {
+  };
+  const createMonitor = async (c: RequestContext) => {
     const monitor = await c.get("context").createMonitorResource(c.get("value"), c.get("idempotency"), c.get("resolved")?.monitorLimit);
     if (monitor === null) return jsonError(409, "Monitor allowance reached");
     if (monitor === destinationPendingConfirmation) return pendingAssignment();
     return monitor ? createResponse(monitor) : invalidMonitor();
-  });
-  app.on(...v1Routes.updateMonitor, readBody, async (c: RequestContext) => {
+  };
+  const updateMonitor = async (c: RequestContext) => {
     const value = c.get("value");
     if (value && typeof value === "object" && "destinationChanges" in value) return invalidMonitor();
     const monitor = await c.get("context").editMonitorResource(monitorId(c), value);
     if (monitor === destinationPendingConfirmation) return pendingAssignment();
     if (monitor === undefined) return invalidMonitor();
     return monitor ? Response.json(monitor) : missingMonitor();
-  });
-  app.on(...v1Routes.deleteMonitor, async (c: RequestContext) => {
+  };
+  const deleteMonitor = async (c: RequestContext) => {
     const removed = await c.get("context").remove(monitorId(c));
     return removed ? new Response(null, { status: 204 }) : missingMonitor();
-  });
-  app.all(monitorCollection, () => methodNotAllowed("POST"));
-  app.all(monitorResourcePath, () => methodNotAllowed("GET, PATCH, DELETE"));
+  };
 
   for (const path of ["/api/operator", "/api/operator/webhook", "/api/operator/monitors", destinationsPath]) {
     app.get(path, async (c: RequestContext) => {
@@ -2335,33 +2332,46 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     return destinationResponse(c, result, creating ? 201 : 200);
   };
   const versionedDestinationId = (c: RequestContext) => c.req.path.slice(versionedDestinationsPath.length + 1);
-  app.on(...v1Routes.listDestinations, async (c: RequestContext) => c.req.method === "GET"
-    ? c.json({ destinations: await c.get("context").listVersionedDestinations() }) : methodNotAllowed("GET, POST"));
-  app.on(...v1Routes.createDestination, readBody, async (c: RequestContext) => {
+  const listDestinations = async (c: RequestContext) => c.req.method === "GET"
+    ? c.json({ destinations: await c.get("context").listVersionedDestinations() }) : methodNotAllowed("GET, POST");
+  const createDestination = async (c: RequestContext) => {
     const prepared = await prepareDestination(c, true);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").createDestinationResource(prepared.destination, prepared.origin, c.get("idempotency"));
     return result === "idempotency-conflict" || (result && typeof result === "object")
       ? createResponse(result) : destinationError(result);
-  });
-  app.all(versionedDestinationsPath, () => methodNotAllowed("GET, POST"));
-  app.on(...v1Routes.readDestination, async (c: RequestContext) => {
+  };
+  const readDestination = async (c: RequestContext) => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const destination = await c.get("context").versionedDestination(versionedDestinationId(c));
     return destination ? c.json(destination) : destinationError(null);
-  });
-  app.on(...v1Routes.updateDestination, readBody, async (c: RequestContext) => {
+  };
+  const updateDestination = async (c: RequestContext) => {
     const id = versionedDestinationId(c);
     const prepared = await prepareDestination(c, false, id);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").saveVersionedDestination(id, prepared.destination, prepared.origin);
     return result && typeof result === "object" ? c.json(result) : destinationError(result);
-  });
-  app.on(...v1Routes.deleteDestination, async (c: RequestContext) => {
+  };
+  const deleteDestination = async (c: RequestContext) => {
     const result = await c.get("context").configureDestination(versionedDestinationId(c), null);
     return result && typeof result === "object" ? new Response(null, { status: 204 }) : destinationError(result);
-  });
+  };
+  const v1Handlers = {
+    readStatus, readMonitor, createMonitor, updateMonitor, deleteMonitor,
+    listDestinations, createDestination, readDestination, updateDestination, deleteDestination,
+  } satisfies Record<keyof typeof v1Routes, Handler<HttpEnv<E>>>;
+  for (const key of Object.keys(v1Routes) as (keyof typeof v1Routes)[]) {
+    const [method, path] = v1Routes[key];
+    if (method === "POST" || method === "PATCH") app.on(method, path, readBody, v1Handlers[key]);
+    else app.on(method, path, v1Handlers[key]);
+  }
+  app.all(versionedStatusPath, () => methodNotAllowed("GET"));
+  app.all(monitorCollection, () => methodNotAllowed("POST"));
+  app.all(monitorResourcePath, () => methodNotAllowed("GET, PATCH, DELETE"));
+  app.all(versionedDestinationsPath, () => methodNotAllowed("GET, POST"));
   app.all(versionedDestinationPath, () => methodNotAllowed("GET, PATCH, DELETE"));
+
   app.post(destinationsPath, readBody, saveDestination);
   app.put(destinationPath, readBody, saveDestination);
   app.post(resendPath, async c => {
