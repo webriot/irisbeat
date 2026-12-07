@@ -6,11 +6,12 @@ import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { and, desc, eq, gt, isNull, or, placeholder } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/durable-sqlite";
 import { apiKeyInput, apiKeyMetadata, apiKeys } from "./api-keys";
-import { openAPIRouteHandler } from "hono-openapi";
-import { apiDocumentation, apiOperation, apiSpecPath, destinationCreateInput, destinationNameInput, destinationPatchInput, destinationResponseSchema, destinationsResponseSchema, monitorResponseSchema, statusResponseSchema } from "./api-v1";
+import openapiDocument from "../docs/openapi.json";
+import { v1Routes } from "./api-v1-routes";
+import { destinationNameInput } from "./destination-name";
 import { recipientScript } from "./browser/recipient.generated";
 import { calendar, nextOccurrence } from "./calendar";
-import { configurationName, destinationPendingConfirmation, minimumCheckIntervalSeconds, MonitorConfigurations, monitorCreateInput, monitorPatchInput, monitorResource, monitorSettings, timingDefaults, type Monitor } from "./monitor-configuration";
+import { configurationName, destinationPendingConfirmation, minimumCheckIntervalSeconds, MonitorConfigurations, monitorResource, monitorSettings, timingDefaults, type Monitor } from "./monitor-configuration";
 import { connect } from "cloudflare:sockets";
 import { parseEmailAddress, parseWebhook, type AlertDestination, type ConfirmationIdentity, type ConfirmationJob, type NewNotificationDestination, type NotificationDestination, type NotificationEligibility, type NotificationJob, type NotificationQueueJob } from "./notification-jobs";
 import type { NotificationDeliveryIdentity, SubmissionReport } from "./notification-outcomes";
@@ -2061,15 +2062,12 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     }
     await next();
   };
-  const versionedStatusPath = "/api/v1/status";
+  const [, versionedStatusPath] = v1Routes.readStatus;
   app.use(versionedStatusPath, versionedAuthorization("read"));
-  app.get(versionedStatusPath, apiOperation("Read Monitor status", { success: statusResponseSchema }), async (c: RequestContext) => c.req.method === "GET"
+  app.on(...v1Routes.readStatus, async (c: RequestContext) => c.req.method === "GET"
     ? c.json(await c.get("context").versionedStatus()) : methodNotAllowed("GET"));
   app.all(versionedStatusPath, () => methodNotAllowed("GET"));
-  app.get(apiSpecPath, getOnly, openAPIRouteHandler(app, {
-    documentation: apiDocumentation,
-    exclude: /^(?!\/api\/v1\/)/,
-  }));
+  app.get("/api/v1/openapi.json", getOnly, c => c.json(openapiDocument));
   const asset = (render: StatusRender): MiddlewareHandler<HttpEnv<E>> => async c => {
     const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(render.body));
     const version = Array.from(new Uint8Array(hash), byte => byte.toString(16).padStart(2, "0")).join("");
@@ -2121,7 +2119,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   const previewPath = "/api/operator/schedule-preview";
   const ticketPath = "/api/operator/events/ticket";
   const destinationsPath = "/api/operator/destinations";
-  const versionedDestinationPath = versionedDestinationsPath + "/:id";
+  const [, versionedDestinationPath] = v1Routes.readDestination;
   for (const path of [versionedDestinationsPath, versionedDestinationPath]) app.use(path, versionedAuthorization("write"));
   const apiKeysPath = "/api/operator/api-keys";
   const apiKeyPath = apiKeysPath + "/:id";
@@ -2230,7 +2228,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
   app.all(apiKeyPath, () => methodNotAllowed("DELETE"));
   // IDs are opaque: read the original path rather than Hono's decoded params.
   const monitorId = (c: RequestContext) => c.req.path.split("/")[4];
-  const monitorResourcePath = monitorCollection + "/:id";
+  const [, monitorResourcePath] = v1Routes.readMonitor;
   for (const path of [monitorCollection, monitorResourcePath]) app.use(path, versionedAuthorization("write"));
   const invalidMonitor = () => jsonError(400, "Invalid Monitor configuration");
   const pendingAssignment = () => Response.json({
@@ -2238,20 +2236,18 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     code: destinationPendingConfirmation,
   }, { status: 400 });
   const missingMonitor = () => jsonError(404, "Monitor not found");
-  app.get(monitorResourcePath, apiOperation("Read a Monitor", { write: true, id: true, success: monitorResponseSchema }), async (c: RequestContext) => {
+  app.on(...v1Routes.readMonitor, async (c: RequestContext) => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const monitor = await c.get("context").readMonitorResource(monitorId(c));
     return monitor ? Response.json(monitor) : missingMonitor();
   });
-  app.post(monitorCollection, apiOperation("Create a Monitor", {
-    write: true, status: 201, body: monitorCreateInput, success: monitorResponseSchema, errors: [409],
-  }), readBody, async (c: RequestContext) => {
+  app.on(...v1Routes.createMonitor, readBody, async (c: RequestContext) => {
     const monitor = await c.get("context").createMonitorResource(c.get("value"), c.get("idempotency"), c.get("resolved")?.monitorLimit);
     if (monitor === null) return jsonError(409, "Monitor allowance reached");
     if (monitor === destinationPendingConfirmation) return pendingAssignment();
     return monitor ? createResponse(monitor) : invalidMonitor();
   });
-  app.patch(monitorResourcePath, apiOperation("Update a Monitor", { write: true, id: true, body: monitorPatchInput, success: monitorResponseSchema }), readBody, async (c: RequestContext) => {
+  app.on(...v1Routes.updateMonitor, readBody, async (c: RequestContext) => {
     const value = c.get("value");
     if (value && typeof value === "object" && "destinationChanges" in value) return invalidMonitor();
     const monitor = await c.get("context").editMonitorResource(monitorId(c), value);
@@ -2259,7 +2255,7 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     if (monitor === undefined) return invalidMonitor();
     return monitor ? Response.json(monitor) : missingMonitor();
   });
-  app.delete(monitorResourcePath, apiOperation("Delete a Monitor", { write: true, id: true, status: 204 }), async (c: RequestContext) => {
+  app.on(...v1Routes.deleteMonitor, async (c: RequestContext) => {
     const removed = await c.get("context").remove(monitorId(c));
     return removed ? new Response(null, { status: 204 }) : missingMonitor();
   });
@@ -2339,11 +2335,9 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
     return destinationResponse(c, result, creating ? 201 : 200);
   };
   const versionedDestinationId = (c: RequestContext) => c.req.path.slice(versionedDestinationsPath.length + 1);
-  app.get(versionedDestinationsPath, apiOperation("List notification destinations", { write: true, success: destinationsResponseSchema }), async (c: RequestContext) => c.req.method === "GET"
+  app.on(...v1Routes.listDestinations, async (c: RequestContext) => c.req.method === "GET"
     ? c.json({ destinations: await c.get("context").listVersionedDestinations() }) : methodNotAllowed("GET, POST"));
-  app.post(versionedDestinationsPath, apiOperation("Create a notification destination", {
-    write: true, status: 201, body: destinationCreateInput, success: destinationResponseSchema, errors: [409, 429, 503],
-  }), readBody, async (c: RequestContext) => {
+  app.on(...v1Routes.createDestination, readBody, async (c: RequestContext) => {
     const prepared = await prepareDestination(c, true);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").createDestinationResource(prepared.destination, prepared.origin, c.get("idempotency"));
@@ -2351,21 +2345,19 @@ function createApp<E extends EngineEnv>(adapter?: HostedAdapter<E>) {
       ? createResponse(result) : destinationError(result);
   });
   app.all(versionedDestinationsPath, () => methodNotAllowed("GET, POST"));
-  app.get(versionedDestinationPath, apiOperation("Read a notification destination", { write: true, id: true, success: destinationResponseSchema }), async (c: RequestContext) => {
+  app.on(...v1Routes.readDestination, async (c: RequestContext) => {
     if (c.req.method !== "GET") return methodNotAllowed("GET, PATCH, DELETE");
     const destination = await c.get("context").versionedDestination(versionedDestinationId(c));
     return destination ? c.json(destination) : destinationError(null);
   });
-  app.patch(versionedDestinationPath, apiOperation("Update a notification destination", {
-    write: true, id: true, body: destinationPatchInput, success: destinationResponseSchema, errors: [409, 429, 503],
-  }), readBody, async (c: RequestContext) => {
+  app.on(...v1Routes.updateDestination, readBody, async (c: RequestContext) => {
     const id = versionedDestinationId(c);
     const prepared = await prepareDestination(c, false, id);
     if (prepared instanceof Response) return prepared;
     const result = await c.get("context").saveVersionedDestination(id, prepared.destination, prepared.origin);
     return result && typeof result === "object" ? c.json(result) : destinationError(result);
   });
-  app.delete(versionedDestinationPath, apiOperation("Delete a notification destination", { write: true, id: true, status: 204 }), async (c: RequestContext) => {
+  app.on(...v1Routes.deleteDestination, async (c: RequestContext) => {
     const result = await c.get("context").configureDestination(versionedDestinationId(c), null);
     return result && typeof result === "object" ? new Response(null, { status: 204 }) : destinationError(result);
   });

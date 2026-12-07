@@ -118,7 +118,7 @@ function availabilityTotals({ history }) {
   try {
     const spec = await request('a.example', '/api/v1/openapi.json');
     assert.equal(spec.status, 200, 'packed Worker serves its v1 spec');
-    assert.ok((await spec.json()).paths['/api/v1/monitors'].post);
+    assert.deepEqual(await spec.json(), JSON.parse(readFileSync('docs/openapi.json', 'utf8')));
     const recipientScript = await request('a.example', '/notifications/confirm.js');
     assert.equal(recipientScript.status, 200, 'packed Worker serves its compiled browser asset');
     assert.match(recipientScript.headers.get('Content-Type'), /^text\/javascript/);

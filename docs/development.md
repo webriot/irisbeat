@@ -31,9 +31,14 @@ Calendar validation benchmark. Pass `--temporal` to check native time-zone
 handling against the legacy path in local workerd.
 
 Run `npm run build:spec` after changing a v1 route or schema. PR CI regenerates
-the document and checks it with oasdiff. Run `npm run build:browser` after
+the document and checks it with oasdiff. Commit `docs/openapi.json` so the
+Worker can serve it directly. Run `npm run build:browser` after
 changing the recipient script. Commit the generated asset so the packed engine
 can serve it without a browser build step.
+
+The Durable Object SQL DDL owns the `api_keys` layout. When changing it, update
+the Drizzle mapping and test the upgrade from existing SQLite state. The API
+key suite checks the mapping against the table created by the Worker.
 
 See [release verification](install.md#prepare-and-verify-a-release-no-publication) for the full release check and predecessor commands.
 
