@@ -23,5 +23,45 @@ jobs:
       - run: npm run test:delivery
       - run: npm run test:delivery:upgrade
       - run: npm run test:consumer
+      - run: node test/calendar-cost.cjs --temporal
       - run: npm run build
       - run: npm run build:delivery
+      - name: Generate the v1 API spec
+        run: |
+          npm run build:spec -- .tmp/openapi.json
+          diff -u docs/openapi.json .tmp/openapi.json
+      - uses: oasdiff/oasdiff-action/validate@533dbf3adf9462a3f4fe58bd61231c977d837342 # v0.2.3
+        with:
+          spec: .tmp/openapi.json
+      - name: Find the v1 API baseline
+        id: api-baseline
+        env:
+          BASE_REVISION: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          while read -r revision; do
+            if git cat-file -e "$revision:docs/openapi.json" 2>/dev/null; then
+              git show "$revision:docs/openapi.json" > .tmp/openapi-base.json
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              break
+            fi
+          done < <(git tag --merged HEAD --list 'v*' --sort=-version:refname; printf '%s\n' "$BASE_REVISION")
+      - if: steps.api-baseline.outputs.found == 'true'
+        uses: oasdiff/oasdiff-action/breaking@533dbf3adf9462a3f4fe58bd61231c977d837342 # v0.2.3
+        with:
+          base: .tmp/openapi-base.json
+          revision: .tmp/openapi.json
+          fail-on: ERR
+          review: 'false'
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - run: npm run types
+      - run: npm run test:ui

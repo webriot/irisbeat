@@ -14,12 +14,26 @@ Cloudflare's Workers runtime is supplied by the platform, not distributed here.
 Development/build dependencies retain their respective licenses and notices in
 the packages installed by npm ci. Preserve those notices if redistributing them.
 
-Hono (https://hono.dev), used for routing and component rendering, is MIT licensed.
-Bundled distributions retain the following notice:
+Drizzle ORM (https://orm.drizzle.team/) is licensed under Apache-2.0.
+The upstream license is at https://github.com/drizzle-team/drizzle-orm/blob/main/LICENSE.
+
+The following runtime packages are MIT licensed. Bundled distributions
+retain their copyright and permission notices:
+
+Hono and @hono/standard-validator (https://hono.dev)
+hono-openapi (https://github.com/rhinobase/hono-openapi)
+Zod (https://zod.dev)
+Quansync (https://github.com/quansync-dev/quansync)
+@standard-community/standard-json and @standard-community/standard-openapi
+(https://github.com/standard-community)
 
 MIT License
 
 Copyright (c) 2021 - present, Yusuke Wada and Hono contributors
+Copyright (c) 2022 - present, Yusuke Wada and Hono contributors
+Copyright (c) 2024 Rhinobase
+Copyright (c) 2025 Colin McDonnell
+Copyright (c) 2025-PRESENT Anthony Fu <https://github.com/antfu> and Kevin Deng <https://github.com/sxzz>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
@@ -38,3 +52,21 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+zod-to-json-schema (https://github.com/StefanTerdell/zod-to-json-schema)
+
+ISC License
+
+Copyright (c) 2020, Stefan Terdell
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.

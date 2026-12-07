@@ -116,6 +116,13 @@ function availabilityTotals({ history }) {
   const incidentJobs = () => queued.filter(({ event }) => event.kind.startsWith('incident.'));
   const incidentTransitionsFor = monitorId => incidentJobs().filter(job => job.monitorId === monitorId).map(job => job.event.kind);
   try {
+    const spec = await request('a.example', '/api/v1/openapi.json');
+    assert.equal(spec.status, 200, 'packed Worker serves its v1 spec');
+    assert.ok((await spec.json()).paths['/api/v1/monitors'].post);
+    const recipientScript = await request('a.example', '/notifications/confirm.js');
+    assert.equal(recipientScript.status, 200, 'packed Worker serves its compiled browser asset');
+    assert.match(recipientScript.headers.get('Content-Type'), /^text\/javascript/);
+    assert.match(await recipientScript.text(), /location\.hash/);
     {
       const response = await mf.dispatchFetch('https://a.example/api/status/events/v2', { headers: { Upgrade: 'websocket', Origin: 'https://a.example', 'x-test-at': String(now) } });
       assert.equal(response.status, 101, 'packed consumer routes public upgrades');

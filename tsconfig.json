@@ -23,6 +23,7 @@
     "vitest.config.ts"
   ],
   "exclude": [
+    "src/browser/recipient.ts",
     "test/consumer",
     "test/ui/*.pw.ts"
   ]

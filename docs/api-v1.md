@@ -1,5 +1,7 @@
 # Irisbeat automation API v1
 
+The [OpenAPI document](openapi.json) is generated from the v1 routes and is available at `GET /api/v1/openapi.json`.
+
 | Method and path | Access | Reference |
 | --- | --- | --- |
 | `GET /api/v1/status` | Read or Write API key, or installation secret | [Monitor status](#monitor-status) |
