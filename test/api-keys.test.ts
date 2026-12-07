@@ -3,6 +3,8 @@ import worker, { createHostedWorker, type Status } from '../src/index';
 import { env } from 'cloudflare:workers';
 import { createScheduledController, evictDurableObject, reset, runInDurableObject } from 'cloudflare:test';
 import { afterEach, expect, it, vi } from 'vitest';
+import { getTableConfig } from 'drizzle-orm/sqlite-core';
+import { apiKeys } from '../src/api-keys';
 import { statusResponseSchema } from '../src/api-v1';
 
 const installation = 'test-installation-secret';
@@ -28,6 +30,29 @@ async function issue(body: { name: string; role: 'read' | 'write'; expiresAt?: n
 }
 
 afterEach(async () => { vi.restoreAllMocks(); await reset(); });
+
+it('matches the Drizzle API key mapping to the SQLite schema', async () => {
+  const context = env.MONITORING.getByName('personal');
+  const table = getTableConfig(apiKeys);
+  const { columns, uniqueColumns } = await runInDurableObject(context, (_instance, { storage }) => ({
+    columns: storage.sql.exec(`SELECT name, type, "notnull", pk FROM pragma_table_info(?) ORDER BY cid`, table.name).toArray(),
+    uniqueColumns: storage.sql.exec(`
+      SELECT index_column.name
+      FROM pragma_index_list(?) AS idx
+      JOIN pragma_index_info(idx.name) AS index_column
+      WHERE idx."unique" = 1 AND idx.origin != 'pk' AND idx.partial = 0
+        AND (SELECT count(*) FROM pragma_index_info(idx.name)) = 1
+    `, table.name).toArray(),
+  }));
+  expect(columns).toEqual(table.columns.map(column => ({
+    name: column.name,
+    type: column.getSQLType().toUpperCase(),
+    // The legacy rowid table does not declare NOT NULL on its TEXT PRIMARY KEY.
+    notnull: Number(column.notNull && !column.primary),
+    pk: Number(column.primary),
+  })));
+  expect(uniqueColumns).toEqual(table.columns.filter(column => column.isUnique).map(column => ({ name: column.name })));
+});
 
 it('reads and revokes a key written with the existing SQLite layout', async () => {
   const context = env.MONITORING.getByName('personal');

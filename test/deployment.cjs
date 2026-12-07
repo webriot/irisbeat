@@ -57,6 +57,8 @@ const { Miniflare, convertV4MiniflareOptions } = localRequire('miniflare');
       const { outputs } = JSON.parse(readFileSync(join(outdir, 'bundle-meta.json'), 'utf8'));
       const emittedModules = Object.values(outputs).flatMap(output =>
         Object.entries(output.inputs).filter(([, input]) => input.bytesInOutput > 0).map(([file]) => file));
+      assert.ok(!emittedModules.some(file => /\/(?:hono-openapi|zod-to-json-schema|standard-openapi|standard-json)\//.test(file)),
+        name + ' excludes OpenAPI generation dependencies');
       for (const module of deliveryModules) {
         assert.equal(emittedModules.some(file => file.endsWith('/' + module + '.ts')), name === deliveryName,
           module + ' belongs exclusively to the delivery bundle');

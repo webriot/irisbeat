@@ -1,22 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { describeRoute, resolver } from "hono-openapi";
 import { z } from "zod";
+import { destinationNameInput } from "./destination-name";
 
-export const apiSpecPath = "/api/v1/openapi.json";
-export const apiDocumentation = {
-  openapi: "3.1.0",
-  info: {
-    title: "Irisbeat automation API",
-    version: "1",
-    description: "Monitor status and configuration, and notification destinations.",
-  },
-  components: { securitySchemes: { bearer: { type: "http" as const, scheme: "bearer" } } },
-};
-
-export const destinationNameInput = z.string().refine(value => {
-  const name = value.trim();
-  return name.length > 0 && name.length <= 120 && !/[\r\n]/.test(name);
-}).describe("Trimmed to a single line of 1 to 120 characters.");
 const webhookUrl = z.string().regex(/^\S+$/);
 const destinationWebhookInput = webhookUrl.max(2048).meta({ format: "uri" });
 const destinationAddressInput = z.string().max(254);
@@ -76,51 +61,3 @@ export const statusResponseSchema = z.strictObject({
     id: z.string(), monitorId: z.string(), monitorName: z.string().nullable(), openedAt: z.int(), closedAt: z.int().nullable(),
   })),
 });
-
-function json(schema: z.ZodType) {
-  return { "application/json": { schema: resolver(schema) } };
-}
-const error = json(z.strictObject({ error: z.string(), code: z.string().optional() }).meta({ id: "Error" }));
-const failures = {
-  400: { description: "Invalid request", content: error },
-  401: {
-    description: "Missing or invalid credentials", content: error,
-    headers: { "WWW-Authenticate": { schema: { type: "string", const: "Bearer" } } },
-  },
-  403: { description: "Write credentials required", content: error },
-  404: { description: "Resource or hosted installation unavailable", content: { ...error, "text/plain": { schema: { type: "string" } } } },
-  409: { description: "Conflict with existing configuration or Create receipt", content: error },
-  413: { description: "Request body too large" },
-  415: { description: "Use application/json", content: error },
-  429: { description: "Confirmation cooldown", content: error },
-  503: { description: "Email sending is unavailable", content: error },
-} as const;
-
-export function apiOperation(summary: string, options: {
-  write?: true; id?: true; body?: z.ZodType; success?: z.ZodType; status?: 200 | 201 | 204;
-  errors?: (keyof typeof failures)[];
-}) {
-  const { write, id, body, success, status = 200, errors = [] } = options;
-  return describeRoute({
-    summary,
-    description: write ? "Requires a Write API key or the installation secret." : "Requires a Read or Write API key or the installation secret.",
-    security: [{ bearer: [] }],
-    parameters: [
-      ...(id ? [{ in: "path" as const, name: "id", required: true, schema: { type: "string" as const } }] : []),
-      ...(status === 201 ? [{
-        in: "header" as const, name: "Idempotency-Key",
-        schema: { type: "string" as const, minLength: 1, maxLength: 128, pattern: "^[!-+\\x2D-~]+$" },
-      }] : []),
-    ],
-    ...(body && { requestBody: { required: true, content: json(body) } }),
-    responses: {
-      ...Object.fromEntries([401, 404, ...(write ? [403] : []), ...(body ? [400, 413, 415] : []), ...errors]
-        .map(code => [code, failures[code as keyof typeof failures]])),
-      [status]: {
-        description: status === 204 ? "Deleted" : status === 201 ? "Created" : "Success",
-        ...(success && { content: json(success) }),
-        ...(status === 201 && { headers: { Location: { schema: { type: "string", format: "uri-reference" } } } }),
-      },
-    },
-  });
-}

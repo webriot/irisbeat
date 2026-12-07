@@ -17,7 +17,7 @@ the packages installed by npm ci. Preserve those notices if redistributing them.
 Drizzle ORM (https://orm.drizzle.team/) is licensed under Apache-2.0.
 The upstream license is at https://github.com/drizzle-team/drizzle-orm/blob/main/LICENSE.
 
-The following runtime packages are MIT licensed. Bundled distributions
+The following runtime and build packages are MIT licensed. Distributions
 retain their copyright and permission notices:
 
 Hono and @hono/standard-validator (https://hono.dev)
