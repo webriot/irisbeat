@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { customType, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
-import { z } from "zod";
+import * as z from "zod/v4";
 
 const roles = ["read", "write"] as const;
 const digest = customType<{ data: ArrayBuffer }>({ dataType: () => "blob" });

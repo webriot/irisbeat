@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { calendar, nextOccurrence, type Schedule } from "./calendar";
 import { selectableDestination, type NotificationDestination, type NotificationSelection } from "./notification-jobs";
-import { z } from "zod";
+import * as z from "zod/v4";
 
 export const destinationPendingConfirmation = "destination_pending_confirmation";
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-import { z } from "zod";
+import * as z from "zod/v4";
 
 export const destinationNameInput = z.string().refine(value => {
   const name = value.trim();
